@@ -251,6 +251,5 @@ Full transparency: these are the exact keys and values, straight from the source
 **Not in the registry directly:** per-display scaling is changed through the `DisplayConfigGetDeviceInfo`/`DisplayConfigSetDeviceInfo` API (Windows persists the result in its own display database); the snapshots for it live in `config.json`, not the registry.
 
 ---
----
 
 *Everything above is as shipped and device-verified at the time of writing. If you're building a launcher shell, an overlay, or anything that fights Steam Input for a controller — take what you need. That's why this page exists.*
