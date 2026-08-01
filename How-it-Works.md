@@ -16,7 +16,7 @@ WSGM registers itself as the **per-user Windows shell** by writing
 Details that matter:
 
 - **The previous shell value is snapshotted** (value, existence, and registry kind — `REG_SZ` vs `REG_EXPAND_SZ`) into WSGM's config before we overwrite it, so uninstall restores *exactly* what was there, including the "value absent" case.
-- We also flip the Xbox **`GamingConfiguration\StartupToGamingHome`** value while installed, so the Xbox Full Screen Experience doesn't compete for the session — snapshotted and restored the same way, and only reverted if the current value is still the one we wrote.
+- We also set **`HKCU\Software\Microsoft\Windows\CurrentVersion\GamingConfiguration` → `StartupToGamingHome` = `0`** (REG_DWORD) while installed, so the Xbox Full Screen Experience doesn't compete for the session — snapshotted and restored the same way, and only reverted if the current value is still the `0` we wrote.
 - **Winlogon's `AutoRestartShell`** watches the shell process and respawns it if it dies. This cuts both ways: it's free crash recovery, but it also means any "get me out" path must fix the registry *first* — if you start Explorer while still registered as shell, Winlogon happily resurrects you *next to* the desktop. Every recovery path in `Program.cs` therefore restores the shell registration **before** starting Explorer.
 - A **single-instance mutex** (`Local\WSGM.Shell`) is held only in shell mode. AutoRestartShell respawns during our own explorer-kill transitions are harmless: the new instance fails to acquire the mutex and exits immediately.
 
@@ -55,7 +55,7 @@ Handheld companion tools (Handheld Companion, RTSS, etc.) are launched before St
 
 ## 3. Steam integration: protocol URLs everywhere
 
-WSGM is Steam-exclusive by design and never asks you where Steam is: it reads `HKCU\Software\Valve\Steam\SteamExe` (falling back to the machine-wide `InstallPath`) (`Core/Steam.cs`). All control flows through `steam://` protocol URLs:
+WSGM is Steam-exclusive by design and never asks you where Steam is: it reads `HKCU\Software\Valve\Steam` → `SteamExe`, falling back to `HKLM\SOFTWARE\WOW6432Node\Valve\Steam` → `InstallPath` (`Core/Steam.cs`; read-only, never written). All control flows through `steam://` protocol URLs:
 
 | Action | Mechanism |
 |---|---|
@@ -172,10 +172,10 @@ Elevated processes spawn elevated children — so an elevated WSGM starting Expl
 
 Game mode wants several machine-level tweaks. The iron rule: **snapshot before the first write, restore the snapshot exactly, survive crashes.** Snapshots persist in `%LOCALAPPDATA%\WSGM\config.json` precisely so a recovery process can restore what a crashed session changed.
 
-- **UAC prompts** (optional, user-consented): consent-prompt values under the HKLM policy key, toggled via an elevated one-shot of WSGM itself (`--set-uac-silent` / `--restore-uac`). Original values snapshotted; restore writes them back.
-- **Lock-on-wake** (optional): the `CONSOLELOCK` power setting, per power scheme, AC *and* DC values individually snapshotted — schemes can genuinely differ, and a flattened restore destroys the user's configuration. The policy override key is only deleted on restore if WSGM created it. `powercfg` exit codes are checked; "applied" is only logged when it actually applied.
-- **Display scale**: game mode forces 100 % scaling (many handheld titles misbehave under 150–200 % DPI). Implemented via the undocumented-but-stable `DisplayConfigGetDeviceInfo`/`SetDeviceInfo` DPI packets. Original per-display scales are captured, **persisted first, and only then changed** — a crash between "set" and "save" would otherwise strand the user at 100 % forever. Each entry is keyed by the GDI source device name so restore survives monitor topology changes; entries that fail to restore stay persisted for the next attempt.
-- **Slate mode / touch keyboard**: game mode writes `ConvertibleSlateMode`-related state so full-screen controller UI doesn't pop the touch keyboard; desktop mode restores the *snapshotted original*, not an assumed default.
+- **UAC prompts** (optional, user-consented): `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System` → `ConsentPromptBehaviorAdmin` and `PromptOnSecureDesktop`, both set to `0` to disable prompts, toggled via an elevated one-shot of WSGM itself (`--set-uac-silent` / `--restore-uac`). Original values snapshotted; restore writes them back. `EnableLUA` in the same key is *read* for status display but never written — UAC itself stays on.
+- **Lock-on-wake** (optional): the **CONSOLELOCK** power setting ("require sign-in on wake"), per power scheme, AC *and* DC values individually snapshotted — schemes can genuinely differ, and a flattened restore destroys the user's configuration. Applied via `powercfg` and visible at `HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\{scheme-GUID}\fea3413e-7e05-4911-9a71-700331f1c294\0e796bdb-100d-47d6-a2d5-f7d2daa51f51` → `ACSettingIndex` / `DCSettingIndex` (`fea3413e-…` = "no subgroup", `0e796bdb-…` = CONSOLELOCK). A pre-existing policy override at `HKLM\SOFTWARE\Policies\Microsoft\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51` would silently win, so it's snapshotted too — and only deleted on restore if WSGM created it. The same toggle also sets `HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization` → `NoLockScreen` (previous value remembered, including "absent"). `powercfg` exit codes are checked; "applied" is only logged when it actually applied.
+- **Display scale**: game mode forces 100 % scaling (many handheld titles misbehave under 150–200 % DPI). Implemented via the undocumented-but-stable `DisplayConfigGetDeviceInfo`/`SetDeviceInfo` DPI packets — no direct registry writes; Windows persists the result in its own display database, and WSGM's snapshots live in `config.json`. Original per-display scales are captured, **persisted first, and only then changed** — a crash between "set" and "save" would otherwise strand the user at 100 % forever. Each entry is keyed by the GDI source device name so restore survives monitor topology changes; entries that fail to restore stay persisted for the next attempt.
+- **Slate mode / touch keyboard**: game mode writes `HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl` → `ConvertibleSlateMode` (device posture, which is what keeps the touch keyboard from popping over full-screen controller UI) and `HKCU\Software\Microsoft\TabletTip\1.7` → `TouchKeyboardTapInvoke`; desktop mode restores the *snapshotted originals*, not assumed defaults.
 
 Uninstall runs a dedicated restore pass (`--uninstall-restore`) **before** the config (and its snapshots) is deleted — with one UAC prompt if the HKLM restores need elevation, and a clear log line if that elevation is declined.
 
@@ -215,40 +215,6 @@ The failure philosophy: **the user must always be able to get their desktop back
 - Corrupt `config.json` is preserved as `config.bad.json` rather than silently overwritten — it contains the snapshots recovery depends on. Explicit JSON `null`s are normalized after load so a hand-edited config can't crash the shell before its recovery handlers are armed.
 
 And underpinning all of it: **the log file is the test harness.** Real testing happens on a device the developer doesn't have physical access to, via pasted `%LOCALAPPDATA%\WSGM\wsgm.log` files. Every decision path logs a distinctive line (`Gamepad added:`, `Steam Input pinned/released`, `Boot splash shown.`, `Memory trimmed (...): X -> Y MB`, `Explorer is running unelevated (self-demotion worked)`, ...) — if a behavior can't be diagnosed from a pasted log, it can't be maintained.
-
----
-
-## Appendix — every registry location WSGM touches
-
-Full transparency: these are the exact keys and values, straight from the source, so you can inspect or fix anything by hand. Everything WSGM *changes* is snapshotted into `%LOCALAPPDATA%\WSGM\config.json` before the first write and restored from that snapshot on uninstall/recovery.
-
-### Written — per-user (HKCU, no admin rights involved)
-
-| Key | Value | What / when |
-|---|---|---|
-| `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon` | `Shell` (REG_SZ) | The shell registration itself: set to `"...\WSGM.exe" --shell` on "Install as shell", restored to the snapshotted previous value (or deleted if none existed) on uninstall/recovery. |
-| `HKCU\Software\Microsoft\Windows\CurrentVersion\GamingConfiguration` | `StartupToGamingHome` (REG_DWORD) | Set to `0` while WSGM is the shell so the Xbox Full Screen Experience doesn't compete for the session; snapshot restored on uninstall (only if the current value is still the `0` WSGM wrote). |
-| `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\WSGM` | `DisplayName`, `DisplayVersion`, `Publisher`, `DisplayIcon`, `InstallLocation`, `UninstallString`, `QuietUninstallString`, `NoModify`, `NoRepair`, `EstimatedSize` | The standard Apps-&-Features uninstall entry written by WSGM's self-install ("Install app" from a portable copy); deleted on uninstall. The Inno setup writes its own equivalent under its usual per-user location. |
-| `HKCU\Software\Microsoft\TabletTip\1.7` | `TouchKeyboardTapInvoke` (REG_DWORD) | Touch-keyboard auto-invoke behavior: written on game/desktop mode transitions; original snapshotted and restored. |
-
-### Written — machine-wide (HKLM, only via explicit opt-in toggles in Settings, each behind one UAC prompt)
-
-| Key | Value | What / when |
-|---|---|---|
-| `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System` | `ConsentPromptBehaviorAdmin`, `PromptOnSecureDesktop` (REG_DWORD) | The "Never show UAC prompts" toggle: both set to `0` to disable prompts; restored to the snapshotted originals (Windows defaults `5`/`1` if nothing was captured). `EnableLUA` is **read** for status display but never written — UAC itself stays on. |
-| `HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl` | `ConvertibleSlateMode` (REG_DWORD) | Device posture: game mode writes laptop posture (suppresses the auto on-screen keyboard over controller UI), desktop mode writes slate posture; original snapshotted and restored. |
-| `HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\{scheme-GUID}\fea3413e-7e05-4911-9a71-700331f1c294\0e796bdb-100d-47d6-a2d5-f7d2daa51f51` | `ACSettingIndex`, `DCSettingIndex` (REG_DWORD) | The "No lock screen after standby" toggle: the **CONSOLELOCK** power setting ("require sign-in on wake"), per power scheme, AC and DC individually — applied via `powercfg` and verified here. `fea3413e-…` is the "no subgroup" GUID, `0e796bdb-…` is CONSOLELOCK. Every scheme's original pair is snapshotted and restored exactly. |
-| `HKLM\SOFTWARE\Policies\Microsoft\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51` | `ACSettingIndex`, `DCSettingIndex` (REG_DWORD) | Policy override for the same CONSOLELOCK setting (a pre-existing override here would silently win over the per-scheme values). Pre-existing values are snapshotted; the key is only deleted on restore if WSGM created it. |
-| `HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization` | `NoLockScreen` (REG_DWORD) | Part of the same toggle: skips the lock-screen curtain. Previous value snapshotted (`absent` is remembered as absent) and restored. |
-
-### Read-only (never written)
-
-| Key | Value | Purpose |
-|---|---|---|
-| `HKCU\Software\Valve\Steam` | `SteamExe` | Steam detection (app + installer). |
-| `HKLM\SOFTWARE\WOW6432Node\Valve\Steam` | `InstallPath` | Steam detection fallback. |
-
-**Not in the registry directly:** per-display scaling is changed through the `DisplayConfigGetDeviceInfo`/`DisplayConfigSetDeviceInfo` API (Windows persists the result in its own display database); the snapshots for it live in `config.json`, not the registry.
 
 ---
 
