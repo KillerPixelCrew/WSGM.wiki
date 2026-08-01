@@ -91,6 +91,7 @@ The pin has sharp edges (all device-verified, encoded in `Core/SteamInputPin.cs`
 - **Scope it to the overlay's lifetime.** Holding the pin while Steam's own window is foreground makes Big Picture treat the pad as *in-game* input and stop responding to it. Pin on overlay open, release on overlay close — never longer.
 - **The pin lives inside Steam and survives your crashes.** If your process dies pinned, Steam stays pinned forever. Therefore *every* exit and recovery path releases it unconditionally — a freshly started recovery process can't know whether a crashed predecessor pinned, so it always fires the release. It's harmless when not pinned.
 - Track your own pin state carefully: a "release" attempted while Steam isn't running goes nowhere, and stale internal state that says "still pinned" blocks every future re-pin.
+- **The pinned layout limits which buttons exist.** Spacewar's passthrough emits a plain **Xbox 360 gamepad** — so controller hotkeys/chords can only use standard X360 buttons. OEM extra buttons (the paddles and vendor keys on handhelds) don't come through and can't be bound as hotkeys. That's a real tradeoff of the pin approach: you get a reliable pad everywhere, but only the standard pad.
 
 ---
 
