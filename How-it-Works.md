@@ -218,4 +218,12 @@ And underpinning all of it: **the log file is the test harness.** Real testing h
 
 ---
 
+## Minimum Windows version
+
+**Supported and tested: Windows 11 (build 22000+).** The installer enforces this, and it is the only place the full stack is device-verified.
+
+The *theoretical* floor, derived from the APIs in use: the touch stack — raw-input observation of the HID digitizer and the `WM_POINTER` promotion pipeline our ghost-click defense targets — has existed since **Windows 8**, so touch is not the limiting factor. What actually pulls the floor up is the runtime: **.NET 9 NativeAOT requires Windows 10 version 1607+**, **SDL3 officially supports Windows 10+**, and the undocumented DisplayConfig DPI-scaling packets are only known-good from Windows 10 1607 onward. So the theoretically-reliable minimum is **64-bit Windows 10, version 1607 or later** — minus two Windows 11-specific behaviors that degrade gracefully there: Explorer's self-de-elevation doesn't exist on Windows 10 (WSGM's scheduled-task repair carries the full load), and the Xbox `GamingConfiguration` key simply doesn't exist (harmless no-op). To be explicit: *untested* territory — supported means Windows 11.
+
+---
+
 *Everything above is as shipped and device-verified at the time of writing. If you're building a launcher shell, an overlay, or anything that fights Steam Input for a controller — take what you need. That's why this page exists.*
