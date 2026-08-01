@@ -218,13 +218,39 @@ And underpinning all of it: **the log file is the test harness.** Real testing h
 
 ---
 
-## 13. Implementation notes
+## Appendix — every registry location WSGM touches
 
-- **NativeAOT**: WSGM ships as a self-contained native binary — no .NET runtime dependency, fast start (matters: it's respawned by Winlogon), and only Universal CRT imports (present on every Windows 11). Consequences: P/Invoke via `LibraryImport` with blittable types only, no COM interop, no reflection-dependent libraries. SDL3 bindings were chosen specifically for being plain DllImport.
-- **Avalonia 11** with Fluent styling and FluentAvalonia for the WinUI-style settings UI (deliberately mirroring Handheld Companion's look, which handheld users already know).
-- **A pile of Avalonia/Win32 micro-gotchas** worth knowing: the 3-argument `DispatcherTimer(interval, priority, callback)` constructor **auto-starts** the timer (breaks every "start if not running" guard — use the parameterless ctor + explicit `Start()`); touch promotion ghosts (§5); layered-window alpha as the reliable fade primitive (§2).
-- Steam is the **only** hard prerequisite, enforced by the installer (with a "install Steam and sign in first" message); Windows 11 is gated via `MinVersion`.
+Full transparency: these are the exact keys and values, straight from the source, so you can inspect or fix anything by hand. Everything WSGM *changes* is snapshotted into `%LOCALAPPDATA%\WSGM\config.json` before the first write and restored from that snapshot on uninstall/recovery.
 
+### Written — per-user (HKCU, no admin rights involved)
+
+| Key | Value | What / when |
+|---|---|---|
+| `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon` | `Shell` (REG_SZ) | The shell registration itself: set to `"...\WSGM.exe" --shell` on "Install as shell", restored to the snapshotted previous value (or deleted if none existed) on uninstall/recovery. |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\GamingConfiguration` | `StartupToGamingHome` (REG_DWORD) | Set to `0` while WSGM is the shell so the Xbox Full Screen Experience doesn't compete for the session; snapshot restored on uninstall (only if the current value is still the `0` WSGM wrote). |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\WSGM` | `DisplayName`, `DisplayVersion`, `Publisher`, `DisplayIcon`, `InstallLocation`, `UninstallString`, `QuietUninstallString`, `NoModify`, `NoRepair`, `EstimatedSize` | The standard Apps-&-Features uninstall entry written by WSGM's self-install ("Install app" from a portable copy); deleted on uninstall. The Inno setup writes its own equivalent under its usual per-user location. |
+| `HKCU\Software\Microsoft\TabletTip\1.7` | `TouchKeyboardTapInvoke` (REG_DWORD) | Touch-keyboard auto-invoke behavior: written on game/desktop mode transitions; original snapshotted and restored. |
+
+### Written — machine-wide (HKLM, only via explicit opt-in toggles in Settings, each behind one UAC prompt)
+
+| Key | Value | What / when |
+|---|---|---|
+| `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System` | `ConsentPromptBehaviorAdmin`, `PromptOnSecureDesktop` (REG_DWORD) | The "Never show UAC prompts" toggle: both set to `0` to disable prompts; restored to the snapshotted originals (Windows defaults `5`/`1` if nothing was captured). `EnableLUA` is **read** for status display but never written — UAC itself stays on. |
+| `HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl` | `ConvertibleSlateMode` (REG_DWORD) | Device posture: game mode writes laptop posture (suppresses the auto on-screen keyboard over controller UI), desktop mode writes slate posture; original snapshotted and restored. |
+| `HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\{scheme-GUID}\fea3413e-7e05-4911-9a71-700331f1c294\0e796bdb-100d-47d6-a2d5-f7d2daa51f51` | `ACSettingIndex`, `DCSettingIndex` (REG_DWORD) | The "No lock screen after standby" toggle: the **CONSOLELOCK** power setting ("require sign-in on wake"), per power scheme, AC and DC individually — applied via `powercfg` and verified here. `fea3413e-…` is the "no subgroup" GUID, `0e796bdb-…` is CONSOLELOCK. Every scheme's original pair is snapshotted and restored exactly. |
+| `HKLM\SOFTWARE\Policies\Microsoft\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51` | `ACSettingIndex`, `DCSettingIndex` (REG_DWORD) | Policy override for the same CONSOLELOCK setting (a pre-existing override here would silently win over the per-scheme values). Pre-existing values are snapshotted; the key is only deleted on restore if WSGM created it. |
+| `HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization` | `NoLockScreen` (REG_DWORD) | Part of the same toggle: skips the lock-screen curtain. Previous value snapshotted (`absent` is remembered as absent) and restored. |
+
+### Read-only (never written)
+
+| Key | Value | Purpose |
+|---|---|---|
+| `HKCU\Software\Valve\Steam` | `SteamExe` | Steam detection (app + installer). |
+| `HKLM\SOFTWARE\WOW6432Node\Valve\Steam` | `InstallPath` | Steam detection fallback. |
+
+**Not in the registry directly:** per-display scaling is changed through the `DisplayConfigGetDeviceInfo`/`DisplayConfigSetDeviceInfo` API (Windows persists the result in its own display database); the snapshots for it live in `config.json`, not the registry.
+
+---
 ---
 
 *Everything above is as shipped and device-verified at the time of writing. If you're building a launcher shell, an overlay, or anything that fights Steam Input for a controller — take what you need. That's why this page exists.*
