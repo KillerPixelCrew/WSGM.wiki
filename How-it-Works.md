@@ -1,6 +1,6 @@
 # How it Works
 
-WSGM (**W**indows **S**team **G**ame **M**ode) reconstructs the SteamOS Game Mode experience on Windows 11 gaming handhelds: sign in, land directly in Steam Big Picture, control everything with the pad and the touchscreen, and never see the desktop unless you ask for it.
+WSGM (**W**indows **S**team **G**ame **M**ode) reconstructs the SteamOS Game Mode experience on Windows 11 — on gaming handhelds, gaming PCs, and DIY Steam Machines alike: sign in, land directly in Steam Big Picture, control everything with the pad and the touchscreen, and never see the desktop unless you ask for it.
 
 This page explains **everything** WSGM does and — more importantly — *why* it does it that way. Nearly every design decision below was forced by a Windows or Steam behavior we ran into on real hardware (an MSI Claw is the primary test device). Where something is marked *device-verified*, it means the obvious approach was tried and failed, and the shipped approach is what actually works. We're laying this out so the next person building on these APIs doesn't have to rediscover it.
 
