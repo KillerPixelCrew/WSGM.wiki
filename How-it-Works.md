@@ -145,9 +145,18 @@ SDL3 (via plain-DllImport C# bindings — see §13 on AOT) owns gamepad access i
 
 ## 8. Elevation, UIPI, and getting back down
 
-**UIPI** (User Interface Privilege Isolation) is why elevation matters at all: a medium-integrity process can neither send input to nor take foreground from a high-integrity window, and — critically for us — **an unelevated window cannot receive raw touch input or stay interactive above an elevated app's window**. Handheld tools like Handheld Companion require elevation for their virtual-controller drivers. If the user runs elevated startup apps, WSGM must match their integrity level or its overlay and gestures die whenever those apps hold focus.
+**UIPI** (User Interface Privilege Isolation) is the rule that makes elevation a system-design problem: a medium-integrity process cannot send input to, inject into, or take foreground from a high-integrity one.
 
-So: if any enabled startup app is marked elevated, WSGM **relaunches itself elevated** at shell start (`Core/SelfElevation.cs`). The unelevated original stays alive as the process Winlogon watches (otherwise AutoRestartShell would endlessly respawn it) and simply waits on the elevated child.
+The reason WSGM elevates at all is **Steam** — or more precisely, what Steam has to be able to do in an elevated world:
+
+- **Steam Input synthesizes input.** If a game (or any focused tool) runs elevated and Steam doesn't, Steam Input's output never reaches it — UIPI silently drops it, and the pad goes dead exactly in the games that need it.
+- **The Steam Overlay injects into the game process.** An unelevated Steam cannot inject into an elevated game, so the overlay simply doesn't appear there.
+
+Steam has no "run elevated" switch, but Windows elevation is **inherited by child processes** — so WSGM elevates *itself*, and the Steam it launches (and every startup app) inherits that integrity level. One elevation prompt at logon buys a whole session where Steam Input and the Steam Overlay work against elevated windows and games.
+
+The same inheritance chain covers the rest: handheld tools like Handheld Companion need elevation for their virtual-controller/HID driver work anyway, and WSGM matching the integrity level keeps its *own* overlay and raw-touch gestures alive when an elevated window holds focus (an unelevated window can neither receive the digitizer stream over an elevated foreground nor take foreground from it).
+
+Mechanically: if any enabled startup app is marked elevated, WSGM **relaunches itself elevated** at shell start (`Core/SelfElevation.cs`). The unelevated original stays alive as the process Winlogon watches (otherwise AutoRestartShell would endlessly respawn it) and simply waits on the elevated child.
 
 ### The de-elevation problem
 
