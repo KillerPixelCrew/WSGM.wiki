@@ -141,6 +141,45 @@ SDL3 (via plain-DllImport C# bindings — see §13 on AOT) owns gamepad access i
 - **Chords are per-physical-pad**: a chord must complete on one controller; buttons accumulate until everything is released (matching Handheld Companion's chord semantics), with an optional hold requirement.
 - **Gamepad navigation** drives any WSGM window: D-pad/stick moves focus through the tab order, A synthesizes activation, B goes back. Text boxes are skipped so focusing them can't pop the touch keyboard mid-navigation.
 
+### Hardware volume buttons: another shell responsibility
+
+Physical **volume up/down/mute** buttons work on the normal desktop because Explorer owns the
+shell-side handling for the unclaimed multimedia commands. Replacing Explorer with WSGM removed
+that final handler: the handheld generated the standard Consumer HID volume command, but no process
+changed the default audio endpoint.
+
+WSGM registers its process window as a **shell-hook window** only while it is the game-mode shell.
+When the foreground app does not handle a volume `APPCOMMAND`, Windows delivers
+`HSHELL_APPCOMMAND` to that window. WSGM accepts volume up, down, and mute only, then calls the
+default render endpoint's `IAudioEndpointVolume` step/mute methods. The actual Core Audio COM work
+lives in the small native `WSGM.VolumeControl.dll` helper; the NativeAOT C# shell keeps managed COM
+interop disabled and crosses that boundary with a blittable P/Invoke. The helper returns the real
+post-change percentage and mute state for logging and display.
+
+The handler is deregistered **before Explorer starts** for desktop mode, so there is never a double
+volume step and Explorer regains its normal role immediately.
+
+#### Volume OSD without stealing a game
+
+After a successful command WSGM shows a top-center percentage/mute indicator for two seconds. It is
+topmost but deliberately **non-activating and click-through**: it cannot take focus, consume a tap,
+or trip Steam Input's focus behavior. The value continues to change even when the visual indicator
+is withheld.
+
+The only visual safety gate is Windows' `SHQueryUserNotificationState`:
+
+- `QUNS_RUNNING_D3D_FULL_SCREEN` means a confirmed exclusive Direct3D game — suppress the OSD, so
+  it cannot disturb that presentation mode.
+- `QUNS_BUSY` must **not** suppress it. Steam Big Picture and borderless-fullscreen games commonly
+  report this generic state despite not being exclusive, and the non-activating OSD works normally
+  there.
+- A locked/not-present session or a failed state query also suppresses the visual indicator as a
+  fail-safe.
+
+This is intentionally not a global keyboard hook or raw keyboard interception; it is the shell's
+documented unhandled-app-command path. Device logs identify every received volume command, endpoint
+result, percentage/mute state, and any OSD suppression reason.
+
 ---
 
 ## 8. Elevation, UIPI, and getting back down
@@ -175,7 +214,7 @@ Game mode wants several machine-level tweaks. The iron rule: **snapshot before t
 - **UAC prompts** (optional, user-consented): `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System` → `ConsentPromptBehaviorAdmin` and `PromptOnSecureDesktop`, both set to `0` to disable prompts, toggled via an elevated one-shot of WSGM itself (`--set-uac-silent` / `--restore-uac`). Original values snapshotted; restore writes them back. `EnableLUA` in the same key is *read* for status display but never written — UAC itself stays on.
 - **Lock-on-wake** (optional): the **CONSOLELOCK** power setting ("require sign-in on wake"), per power scheme, AC *and* DC values individually snapshotted — schemes can genuinely differ, and a flattened restore destroys the user's configuration. Applied via `powercfg` and visible at `HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\{scheme-GUID}\fea3413e-7e05-4911-9a71-700331f1c294\0e796bdb-100d-47d6-a2d5-f7d2daa51f51` → `ACSettingIndex` / `DCSettingIndex` (`fea3413e-…` = "no subgroup", `0e796bdb-…` = CONSOLELOCK). A pre-existing policy override at `HKLM\SOFTWARE\Policies\Microsoft\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51` would silently win, so it's snapshotted too — and only deleted on restore if WSGM created it. The same toggle also sets `HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization` → `NoLockScreen` (previous value remembered, including "absent"). `powercfg` exit codes are checked; "applied" is only logged when it actually applied.
 - **Display scale**: game mode forces 100 % scaling (many handheld titles misbehave under 150–200 % DPI). Implemented via the undocumented-but-stable `DisplayConfigGetDeviceInfo`/`SetDeviceInfo` DPI packets — no direct registry writes; Windows persists the result in its own display database, and WSGM's snapshots live in `config.json`. Original per-display scales are captured, **persisted first, and only then changed** — a crash between "set" and "save" would otherwise strand the user at 100 % forever. Each entry is keyed by the GDI source device name so restore survives monitor topology changes; entries that fail to restore stay persisted for the next attempt.
-- **Slate mode / touch keyboard**: game mode writes `HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl` → `ConvertibleSlateMode` (device posture, which is what keeps the touch keyboard from popping over full-screen controller UI) and `HKCU\Software\Microsoft\TabletTip\1.7` → `TouchKeyboardTapInvoke`; desktop mode restores the *snapshotted originals*, not assumed defaults.
+- **Slate mode / touch keyboard**: on devices that already expose it, game mode changes `HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl` → `ConvertibleSlateMode` (device posture, which keeps the touch keyboard from popping over full-screen controller UI) and changes `HKCU\Software\Microsoft\TabletTip\1.7` → `TouchKeyboardTapInvoke`. On normal PCs where `ConvertibleSlateMode` was absent, WSGM never creates or deletes it. The pre-WSGM state is snapshotted before any write; recovery and uninstall restore only values WSGM actually changed, never assumed defaults.
 
 Uninstall runs a dedicated restore pass (`--uninstall-restore`) **before** the config (and its snapshots) is deleted — with one UAC prompt if the HKLM restores need elevation, and a clear log line if that elevation is declined.
 
@@ -208,7 +247,7 @@ A resident shell is judged by its Task Manager number while a game runs. WSGM's 
 
 The failure philosophy: **the user must always be able to get their desktop back**, and no WSGM crash may leave a machine-level change behind.
 
-- `--restore-shell` is the bulletproof manual escape: it runs before logging and before any UI framework init (a corrupt profile must not block it), restores the shell registration, starts Explorer, releases the Steam Input pin, restores display scaling and desktop slate posture.
+- `--restore-shell` is the bulletproof manual escape: it runs before logging and before any UI framework init (a corrupt profile must not block it), restores the shell registration, starts Explorer, releases the Steam Input pin, and restores the saved display-scale and slate-mode state.
 - `Panic()` (any unhandled exception in shell mode) does the same — registration first (so AutoRestartShell can't resurrect WSGM beside the desktop), then Explorer, then the restores.
 - The crash-loop breaker (§1) is the automatic version.
 - The Steam Input pin release fires on **every** one of these paths unconditionally (§4).
