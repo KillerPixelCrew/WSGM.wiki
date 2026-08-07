@@ -4,52 +4,72 @@ WSGM (**W**indows **S**team **G**ame **M**ode) reconstructs the SteamOS Game Mod
 
 This page explains **everything** WSGM does and — more importantly — *why* it does it that way. Nearly every design decision below was forced by a Windows or Steam behavior we ran into on real hardware (an MSI Claw is the primary test device). Where something is marked *device-verified*, it means the obvious approach was tried and failed, and the shipped approach is what actually works. We're laying this out so the next person building on these APIs doesn't have to rediscover it.
 
-Source references point into the repo (`src/WSGM/...`).
+Source references point into the repo (`src/WSGM/...`, `src/WSGM.LogonService/...`, `native/SteamInput/...`).
 
 ---
 
-## 1. Becoming the shell
+## 1. Starting at sign-in: the logon service (not a shell replacement)
 
-WSGM registers itself as the **per-user Windows shell** by writing
-`HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell` (`Core/ShellRegistration.cs`). Per-user, not machine-wide: other accounts on the device keep Explorer, no admin rights are needed, and uninstalling can't strand anyone.
+**Explorer stays your registered Windows shell.** Earlier WSGM versions replaced the per-user shell (`HKCU\...\Winlogon\Shell`) and booted *instead of* Explorer — and it worked, except for one thing that could not be fixed from that position: a session in which Explorer never initializes has **broken touch features** (most visibly the on-screen touch keyboard). Windows performs per-session setup through Explorer's first run that nothing else can replay.
 
-Details that matter:
+So WSGM 0.6 takes the opposite shape:
 
-- **The previous shell value is snapshotted** (value, existence, and registry kind — `REG_SZ` vs `REG_EXPAND_SZ`) into WSGM's config before we overwrite it, so uninstall restores *exactly* what was there, including the "value absent" case.
-- We also set **`HKCU\Software\Microsoft\Windows\CurrentVersion\GamingConfiguration` → `StartupToGamingHome` = `0`** (REG_DWORD) while installed, so the Xbox Full Screen Experience doesn't compete for the session — snapshotted and restored the same way, and only reverted if the current value is still the `0` we wrote.
-- **Winlogon's `AutoRestartShell`** watches the shell process and respawns it if it dies. This cuts both ways: it's free crash recovery, but it also means any "get me out" path must fix the registry *first* — if you start Explorer while still registered as shell, Winlogon happily resurrects you *next to* the desktop. Every recovery path in `Program.cs` therefore restores the shell registration **before** starting Explorer.
-- A **single-instance mutex** (`Local\WSGM.Shell`) is held only in shell mode. AutoRestartShell respawns during our own explorer-kill transitions are harmless: the new instance fails to acquire the mutex and exits immediately.
+- A machine-wide SYSTEM service, **`WSGMLogonService`** (`src/WSGM.LogonService/`, raw SCM API — no `ServiceBase`), listens for `WTS_SESSION_LOGON` session-change notifications.
+- On logon it reads a small per-user **boot manifest** (`%LOCALAPPDATA%\WSGM\boot.json`, projected from WSGM's config): game-mode boot enabled?, elevate?, which exe. The manifest is treated as untrusted user data — the service does nothing with it except launch the named exe **as that user**, which is why a user-writable manifest is not a privilege escalation.
+- It launches `WSGM.exe --boot` into the session via `CreateProcessAsUser` — with the user's **elevated linked token** when the manifest asks for it. The service runs as SYSTEM and therefore holds `SeTcbPrivilege`, which makes the linked-token route *legal* (see §8 for why this exact route fails from user land). Result: elevated Steam and elevated startup apps **without a single UAC prompt at logon**.
+- A **startup catch-up** sweep covers autologons that beat the auto-start service: on service start, any active session that logged on less than 60 s ago and has no WSGM yet is treated as a fresh logon. Anything older is stale — covering an established desktop unasked would be hostile.
+- The service keeps the launched process handle and acts as a **watchdog**: if WSGM dies dirty in a session that has no Explorer, the service starts Explorer with the *unlinked* user token (Explorer must stay unelevated, §8). One fallback per logon; it never relaunches WSGM.
+- Deliberately **no launch on `WTS_CONSOLE_CONNECT`**: a fast-user-switch reconnect keeps whatever was running. Game-mode boot is a per-*logon* event.
 
-### The crash-loop breaker
+The service logs to `%ProgramData%\WSGM\wsgm-service.log` (SYSTEM must not write into user profiles), but WSGM's own log stays the primary diagnostic surface — the `--boot` start stamps `Run mode: Shell (service boot, elevated=…, session N)` there.
 
-If the shell process keeps dying at logon (broken GPU driver, corrupt config, whatever), the user would be stuck in a black-screen respawn loop. `CrashLoopBreaker` (`Program.cs`) records each shell start in a marker file; on the **3rd start within 2 minutes** it disarms WSGM — restore shell registration, start Explorer, release everything (see §12) — and exits.
+### Timing traps at logon (all device-verified)
 
-*Device-learned refinement:* legitimate rapid restarts (an update restart plus a quick sign-in) look identical to a crash loop from the marker file's perspective, and the breaker once disarmed the shell during normal use. The fix: a **clean exit resets the marker**. Crashes never reach the clean-exit code path, so only dirty deaths accumulate.
+- **The logon notification fires before Explorer even exists.** The first implementation gated the takeover on "is Explorer running?" at WSGM start — and the takeover simply never ran, leaving Explorer alive *behind* Big Picture. The takeover now runs unconditionally on `--boot`; *waiting for Explorer to appear* is part of it.
+- **The logon notification also fires while the Welcome screen is still up.** Proceeding immediately means the user hears Steam starting behind LogonUI. `WTS_SESSION_DESKTOP_READY`, the documented "desktop is ready" notification, is **never delivered** on our test hardware. The working barrier: poll `OpenInputDesktop` until the interactive input desktop is `winsta0\Default` (`Core/InputDesktop.cs`) — a normal-integrity process cannot even open Winlogon's protected desktops, so a failed open reads as "not yet".
 
 ### Mode decision
 
-`Program.DecideMode`: explicit `--shell` / `--settings` / `--overlay-test` flags win; otherwise WSGM runs as shell **iff** it is the registered shell *and* no desktop is alive (`GetShellWindow()` + explorer-process check). Double-clicking the exe on a normal desktop always gets you the settings window, never a hijacked session.
+`Program.DecideMode`: explicit `--boot` / `--shell` / `--settings` / `--overlay-test` flags win; double-clicking the exe on a normal desktop always gets you the settings window, never a hijacked session. A `--shell` start that finds a live desktop (the update-restart case) resumes quietly in desktop mode with the quick-access panel armed. The old "registered as shell + no desktop → shell mode" auto rule survives only for the migration window; new installs never register as shell.
 
-A shell start that finds a **live desktop** (only possible after an update restart or an AutoRestartShell resurrection — updates can only be installed from desktop mode) resumes quietly in desktop mode: no splash, no app launches, no Steam start, no display changes. The quick-access panel stays available.
+### The crash-loop breaker
+
+If the game-mode boot keeps dying (broken GPU driver, corrupt config, whatever), the user must not be stuck in a boot loop. On the **3rd shell start within 2 minutes**, WSGM **disarms the game-mode boot** — `boot.json` is rewritten with the flag off (this write works even when the main config can't be saved), Explorer is started if absent, and the next sign-in is a plain desktop until the toggle in Settings re-arms it. A clean exit resets the counter, so update restarts don't accumulate toward it.
 
 ---
 
-## 2. Boot: splash and startup apps
+## 2. Boot: the cover and the takeover
 
-### Boot splash
+The `--boot` sequence (`Shell/ShellSession.cs`):
 
-At logon WSGM shows a fullscreen, borderless, topmost, black **"Please wait"** cover (`Shell/BootSplash.cs`) so the user never sees companion tools' windows flashing up. It polls every 250 ms for the actual **Big Picture window** and then fades out (layered-window alpha via `SetLayeredWindowAttributes` — Avalonia's `Window.Opacity` is not something we were willing to bet a Win32 fade on). A small bottom-right **Switch to desktop** button (touch + controller) is the escape hatch if Steam never comes up, backed by a 120-second hard timeout.
+1. **Cover first.** The fullscreen boot splash goes up immediately, before anything else — its whole purpose is that the user never sees the desktop assembling itself underneath. (It re-covers itself on display changes, because the game-mode DPI switch happens *later*, under it.)
+2. **Wait for the interactive desktop** (§1's input-desktop barrier).
+3. **Wait for Explorer to finish its logon prep** (`Shell/ExplorerReadiness.cs`): Explorer's shell window (`GetShellWindow()`) *and* its taskbar (`Shell_TrayWnd`) must exist, then a settle delay (default 5 s, configurable) covers Run-key/Startup-folder processing. A 60 s hard cap proceeds regardless, and if a Big Picture window appears *under* the opaque cover (Steam set to autostart in Windows), the wait accelerates immediately — see the CEF occlusion lesson below.
+4. **End Explorer — the right way.** See the next section; this is its own war story.
+5. Apply game-mode posture (display scaling, §9), create the tray host (§6), start the user's startup apps — skipping any that Explorer's own autostart already launched during the settle window — and finally Steam Big Picture.
 
-Two hard-won lessons live in this little window:
+### Ending Explorer: three mechanisms, one survivor
 
-1. **Big Picture's UI is Chromium (steamwebhelper), and CEF *suspends rendering* while its window is fully occluded.** Our first version kept the opaque splash over BP for a comfortable 1.5 s after detecting it — and the BP intro video initialized under the cover and stayed **black** (audio playing, no picture), exactly like BP behaves when covered by a game. The fix: begin the fade **immediately** on detection. The first fade tick drops the layered alpha below opaque, which lifts CEF's occlusion state.
-2. **Don't touch Steam during its intro.** We originally "handed off" by firing `steam://open/bigpicture` as a re-activation after the splash closed — that reliably killed the intro video. Steam takes the foreground by itself when it starts; the splash just needs to get out of the way. (A no-activate `WS_EX_NOACTIVATE` splash variant was also tried against the black-screen symptom and made no difference — the occlusion was the whole story.)
+Explorer is the registered shell again, which means **Winlogon's `AutoRestartShell` watches it and resurrects it when it dies**. Ending it without triggering that is the crux of the whole architecture:
+
+- **`Process.Kill`** — Explorer is back within a second. Winlogon treats the death as a shell crash. *(Device-verified failure.)*
+- **The Restart Manager** (`RmShutdown`, which the docs specifically bless for explorer.exe) — worse: its end-session messages **wedged a freshly logged-on Explorer** for ~30 s (returning error 351), and the eventually-dead shell was respawned anyway. *(Device-verified failure.)*
+- **Explorer's own "Exit Explorer" path** — the hidden Ctrl+Shift+right-click taskbar menu item posts message `0x5B4` (`WM_USER+436`) to `Shell_TrayWnd`. That is an *intentional* shell shutdown in Winlogon's eyes: Explorer tears itself down and **stays down**. *(Device-verified: the shipped mechanism.)*
+
+`ExplorerControl.ExitExplorerAndWait` wraps the message with the safety harness the undocumented path needs: the target `Shell_TrayWnd` is PID-verified to belong to a current-session Explorer (WSGM's own tray host uses the same class name); the initial Explorer PIDs are snapshotted, and any PID that appears *outside* that snapshot is a Winlogon respawn — the takeover **cancels and fails open** rather than killing it (fighting `AutoRestartShell` just loops). If Explorer destroyed its taskbar but a snapshotted process lingers (a shell extension or folder window can hold it open — device-observed), only those *snapshotted* PIDs are terminated. Success requires half a second of *stable* Explorer absence.
+
+**Fail-open is the rule everywhere:** if Explorer refuses to exit, the session stays in desktop mode with the overlay armed — a half-removed desktop next to a refused tray host is strictly worse than no game mode. The same applies to the runtime Desktop → Game Mode switch, which additionally runs the whole exit **off the UI thread** (a synchronous exit once froze the overlay for the exit's full duration) and is serialized so the boot takeover and an overlay button can never race two exits.
+
+### Boot splash lessons
+
+The splash (`Shell/BootSplash.cs`) is a fullscreen, borderless, topmost cover with a spinner, a **Switch to desktop** escape hatch, and a 120-second hard timeout. It polls every 250 ms for the actual Big Picture window and then fades out via layered-window alpha (`SetLayeredWindowAttributes`). Two hard-won lessons:
+
+1. **Big Picture's UI is Chromium (steamwebhelper), and CEF *suspends rendering* while its window is fully occluded.** An early version kept the opaque splash over BP for a comfortable 1.5 s after detecting it — and the BP intro video initialized under the cover and stayed **black** (audio playing, no picture). The fix: begin the fade **immediately** on detection; the first fade tick drops the alpha below opaque, which lifts CEF's occlusion state. This is also why the takeover accelerates when BP appears under the cover.
+2. **Don't touch Steam during its intro.** Firing `steam://open/bigpicture` as a "focus handoff" after the splash closed reliably killed the intro video. Steam takes the foreground by itself; the splash just needs to get out of the way.
 
 ### Startup apps
 
-Handheld companion tools (Handheld Companion, RTSS, etc.) are launched before Steam (`Shell/ShellSession.cs`), each optionally elevated and optionally auto-relaunched if it dies mid-session (`Shell/StartupAppWatcher.cs`, process-name polling with a relaunch delay and a cooldown).
-
-*Device-learned:* apps launched a few hundred milliseconds into the logon session — right after our game-mode display-scale change broadcasts a DPI change to the world — can **hang on startup** (observed with Handheld Companion, intermittently, 2 of 5 boots). There is now a configurable **delay before the first app** (default 3 s) plus a stagger between apps, letting the session and the DPI change settle.
+Companion tools (Handheld Companion, RTSS, …) are launched before Steam, each optionally elevated and optionally auto-relaunched if it dies mid-session (`Shell/StartupAppWatcher.cs`). *Device-learned:* apps launched a few hundred milliseconds into a fresh session — right after a DPI change broadcast — can hang on startup; a configurable delay before the first app (default 3 s) plus a stagger between apps lets things settle. Since Explorer now genuinely runs at sign-in, Windows' own autostart entries fire too — WSGM skips its own startup entries whose process is already alive, so nothing double-launches.
 
 ---
 
@@ -66,13 +86,13 @@ WSGM is Steam-exclusive by design and never asks you where Steam is: it reads `H
 
 Why the cold-start special case: fired as a *protocol* against a non-running Steam, the handler brings Steam up in desktop mode first and switches to Big Picture only after login — visibly janky. Passing the URL as an *argument* boots straight into BP.
 
-Why protocols at all: they're **UIPI-proof**. An unelevated WSGM can't `SetForegroundWindow` its way past an elevated window, but a protocol launch reaches Steam regardless of who currently holds the foreground.
+Why protocols at all: they're **UIPI-proof**. A protocol launch reaches Steam regardless of who currently holds the foreground or at what integrity level.
 
-"Big Picture is actually on screen" is detected by window class + owning process: a visible `SDL_app`-class window owned by a `steam`/`steamwebhelper` process in the current session (`Core/WindowFinder.cs`). Process-existence alone (which our 5-second Steam monitor tracks) is true long before anything renders.
+"Big Picture is actually on screen" is detected by window class + owning process: a visible `SDL_app`-class window owned by a `steam`/`steamwebhelper` process in the current session (`Core/WindowFinder.cs`). Process existence alone is true long before anything renders.
 
 ---
 
-## 4. The Steam Input problem — and the pin
+## 4. The Steam Input problem — and the Lease
 
 This is the single most important discovery in the project.
 
@@ -83,15 +103,19 @@ Things that do **not** work (all tried):
 - Reading XInput/DInput/HID directly while Steam Input is active — you get the profile's output, not the pad.
 - HidHide or similar filter drivers — wrong tool; the pad must remain visible to Steam.
 - "Just don't take focus" — an overlay you can't focus can't host a usable UI.
+- `steam://forceinputappid/480` — the undocumented "pin" that forces Steam Input onto Spacewar's passthrough profile. It *worked*, and shipped in earlier versions, but its edges were sharp: held at the wrong moment it makes Big Picture treat the pad as in-game input and go deaf; it survives your crashes *inside Steam*; and the pinned layout only emits a plain Xbox 360 pad, so OEM paddles and vendor buttons vanish.
 
-What works: **`steam://forceinputappid/480`** — an (undocumented) protocol that pins Steam Input to a specific app's controller configuration *system-wide*, regardless of focus. AppID 480 is *Spacewar*, Valve's test app: every account owns it and its default layout is a plain gamepad passthrough. With the pin applied, the pad stays a pad — in the overlay, on the desktop, everywhere. `steam://forceinputappid/0` releases it.
+What shipped instead is the **Steam Input Lease** (`native/SteamInput/` — a Rust library with a C ABI, designed and written for WSGM): while a lease is held, an injected gate **blocks controller access inside `steam.exe` itself**, leaving the physical device readable by WSGM directly (via SDL) — without changing Steam's active layout, profile, or anything the user configured.
 
-The pin has sharp edges (all device-verified, encoded in `Core/SteamInputPin.cs` + `Overlay/OverlayController.cs`):
+The rules that make it safe (encoded in `Core/SteamInputBlocker.cs` and CLAUDE.md invariant #1):
 
-- **Scope it to the overlay's lifetime.** Holding the pin while Steam's own window is foreground makes Big Picture treat the pad as *in-game* input and stop responding to it. Pin on overlay open, release on overlay close — never longer.
-- **The pin lives inside Steam and survives your crashes.** If your process dies pinned, Steam stays pinned forever. Therefore *every* exit and recovery path releases it unconditionally — a freshly started recovery process can't know whether a crashed predecessor pinned, so it always fires the release. It's harmless when not pinned.
-- Track your own pin state carefully: a "release" attempted while Steam isn't running goes nowhere, and stale internal state that says "still pinned" blocks every future re-pin.
-- **The pinned layout limits which buttons exist.** Spacewar's passthrough emits a plain **Xbox 360 gamepad** — so controller hotkeys/chords can only use standard X360 buttons. OEM extra buttons (the paddles and vendor keys on handhelds) don't come through and can't be bound as hotkeys. That's a real tradeoff of the pin approach: you get a reliable pad everywhere, but only the standard pad.
+- **Scoped to the overlay/taskbar lifetime.** Acquired before a focused WSGM surface opens, released after the last one closes — never held while the user is actually in Big Picture or a game.
+- **Crash-proof by construction.** The lease is an open named-pipe connection; if WSGM dies, Windows closes the pipe and the gate releases itself. No recovery path has to remember to clean it up.
+- **Release requests controller rediscovery** from Steam, so the pad hands straight back.
+
+### The Input Block command
+
+The same machinery has a user-facing sibling: quick access copies a per-game Steam launch option — `"…\steam-input-lease.exe" -- %command%` (the `--` is mandatory) — that blocks Steam Input for just that game, for titles that double-input or fight Steam Input's remapping.
 
 ---
 
@@ -101,9 +125,9 @@ A Steam-QAM-style panel slides in from the right edge (`Overlay/`), leaving the 
 
 ### Focus model
 
-The overlay **takes focus deliberately**, Game-Bar-style — the game stops receiving input while the panel is open. This is only viable *because of the Steam Input pin* (§4): with the pin active, the pad remains readable even though a non-game window has focus. Without the pin this design is impossible — that's the dependency chain that makes everything hang together.
+The overlay **takes focus deliberately**, Game-Bar-style — the game stops receiving input while the panel is open. This is only viable *because of the Steam Input Lease* (§4): with the lease held, the pad remains readable even though a non-game window has focus. Without it this design is impossible — that's the dependency chain that makes everything hang together.
 
-On dismissal, focus restore is strictly gated: the overlay calls back the window that was foreground when it opened (exclusive-fullscreen games sit minimized after losing focus) **only** when no overlay action redirected focus elsewhere and only in game mode. App-switching from the overlay depends on the switched-to window *staying* foreground, so every focus-redirecting action suppresses the restore.
+On dismissal, focus restore is strictly gated: the overlay calls back the window that was foreground when it opened (exclusive-fullscreen games sit minimized after losing focus) **only** when no overlay action redirected focus elsewhere and only in game mode. App-switching from the overlay depends on the switched-to window *staying* foreground, so every focus-redirecting action suppresses the restore. Mode-switch buttons are ignored while an Explorer transition is already in progress (§2) — the state they'd act on is in flux.
 
 ### The Avalonia touch-promotion bug (ghost clicks)
 
@@ -116,69 +140,40 @@ Two defenses, both mandatory:
 
 ### Tap-outside dismissal
 
-Dismiss-on-deactivate is the obvious implementation and it's wrong here: app-cycling deactivates the panel while it must stay open. Instead, tap-outside is detected by **observing** the raw touch stream (§6) and hit-testing contact points against the panel rectangle — no focus semantics involved.
+Dismiss-on-deactivate is the obvious implementation and it's wrong here: app-cycling deactivates the panel while it must stay open. Instead, tap-outside is detected by **observing** the raw touch stream (§7) and hit-testing contact points against the panel rectangle — no focus semantics involved.
+
+### DPI across mode switches
+
+Game mode forces 100 % display scaling while the desktop typically runs 125–200 % (§9), so WSGM's surfaces upscale themselves to the desktop DPI to stay touchable. *Device-learned:* the scale factor must come from **the window's own DPI** (`DesktopScaling`), not from Avalonia's screens cache — that cache only refreshes when an Avalonia window is alive to receive the display-change message, and during a mode switch WSGM is headless. The stale cache made the overlay keep its desktop size after returning to game mode.
 
 ---
 
-## 6. Touch gestures: observation, never interception
+## 6. The game-mode taskbar and the tray host
 
-Edge swipes (open the panel by swiping in from the right/bottom edge) are implemented with **raw input observation only**: `RegisterRawInputDevices` with `RIDEV_INPUTSINK` on the HID digitizer usage page (`Overlay/TouchSwipeMonitor.cs`), parsing contact reports with the `HidP_*` APIs.
+A bottom-edge swipe in game mode opens a thin, centered icon strip of the switchable windows plus system-tray icons (`Overlay/TaskbarWindow`, `Shell/TrayHost.cs`). Two pieces make this work in a session without Explorer:
 
-Principles:
+- **WSGM hosts its own `Shell_TrayWnd`.** `Shell_NotifyIcon` finds "the tray" by window class name — game mode has no Explorer taskbar, so without a stand-in, apps that close to the tray simply lose their icons. `TrayHost` registers a window class literally named `Shell_TrayWnd` (plus the `TrayNotifyWnd` child), parses the `WM_COPYDATA` wire format, and broadcasts `TaskbarCreated` so running apps re-register their icons.
+- **The UIPI gate:** WSGM usually runs elevated (§8), and an *unelevated* app's `Shell_NotifyIcon` message is silently dropped by UIPI at an elevated window — unless `ChangeWindowMessageFilterEx(WM_COPYDATA, MSGFLT_ALLOW)` is applied to the tray window. No shipped replacement shell runs elevated, so this gate is WSGM-specific and took its own device round to find.
 
-- **Never intercept or block input globally.** No low-level mouse/keyboard hooks (the only LL hook in the codebase exists for the few seconds of explicit shortcut recording in Settings). The digitizer stream is observed; Windows and the foreground app receive everything untouched.
-- `RIDEV_INPUTSINK` delivers the stream even when unfocused — which is the whole point: the shell is a background process while a game runs.
-- One process gets **one** raw-input registration per device class; multiple consumers (the shell's monitor plus the Settings test panel) share a single registration with dispatch to all live instances.
-- Windows 11's own edge gestures (EdgeUI) are left untouched — registry tweaks there don't apply to a session where Explorer isn't the shell anyway.
+Hard rule: WSGM's tray host and Explorer's taskbar must **never coexist** (two `Shell_TrayWnd` windows fight over `FindWindow` and icons land unpredictably). The host is destroyed before Explorer starts for desktop mode and recreated only after Explorer verifiably exited — which is precisely why §2's exit *waits* for the processes to be gone instead of fire-and-forgetting. Tile refreshes reconcile in place; a wholesale rebuild would destroy the focused button under the gamepad cursor.
 
 ---
 
-## 7. Controller input
+## 7. Touch gestures and controller input
 
-SDL3 (via plain-DllImport C# bindings — see §13 on AOT) owns gamepad access in a single process-wide event pump (`Input/SdlGamepads.cs`), with SDL's background-events hint set so pad input flows without window focus. On top of that:
+### Touch: observation, never interception
 
-- A UI-thread 16 ms poll produces edge-triggered button events with directional auto-repeat, and full-state events for chord detection.
-- **Chords are per-physical-pad**: a chord must complete on one controller; buttons accumulate until everything is released (matching Handheld Companion's chord semantics), with an optional hold requirement.
-- **Gamepad navigation** drives any WSGM window: D-pad/stick moves focus through the tab order, A synthesizes activation, B goes back. Text boxes are skipped so focusing them can't pop the touch keyboard mid-navigation.
+Edge swipes are implemented with **raw input observation only**: `RegisterRawInputDevices` with `RIDEV_INPUTSINK` on the HID digitizer usage page (`Overlay/TouchSwipeMonitor.cs`), parsing contact reports with the `HidP_*` APIs. No low-level mouse/keyboard hooks (the only LL hook in the codebase exists for the few seconds of explicit shortcut recording in Settings); the digitizer stream is observed and Windows and the foreground app receive everything untouched. `RIDEV_INPUTSINK` delivers the stream without focus — the shell is a background process while a game runs.
+
+### Controller
+
+SDL3 (via plain-DllImport C# bindings — see §12 on AOT) owns gamepad access in a single process-wide event pump (`Input/SdlGamepads.cs`), with background events enabled so pad input flows without window focus. A UI-thread 16 ms poll produces edge-triggered button events with directional auto-repeat, plus full-state events for chord detection. **Chords are per-physical-pad** (matching Handheld Companion's semantics), with an optional hold requirement. **Gamepad navigation** drives any WSGM window: D-pad/stick moves focus through the tab order, A activates, B goes back; text boxes are skipped so focusing them can't pop the touch keyboard mid-navigation.
 
 ### Hardware volume buttons: another shell responsibility
 
-Physical **volume up/down/mute** buttons work on the normal desktop because Explorer owns the
-shell-side handling for the unclaimed multimedia commands. Replacing Explorer with WSGM removed
-that final handler: the handheld generated the standard Consumer HID volume command, but no process
-changed the default audio endpoint.
+Physical volume up/down/mute buttons work on the normal desktop because Explorer owns the shell-side handling for unclaimed multimedia commands. In game mode there is no Explorer, so WSGM registers a **shell-hook window** (game mode only) and handles `HSHELL_APPCOMMAND` volume commands against the default audio endpoint. The Core Audio COM work lives in a small native helper (`WSGM.VolumeControl.dll`) because the NativeAOT shell keeps managed COM interop disabled. The handler is deregistered before Explorer starts for desktop mode, so there is never a double volume step.
 
-WSGM registers its process window as a **shell-hook window** only while it is the game-mode shell.
-When the foreground app does not handle a volume `APPCOMMAND`, Windows delivers
-`HSHELL_APPCOMMAND` to that window. WSGM accepts volume up, down, and mute only, then calls the
-default render endpoint's `IAudioEndpointVolume` step/mute methods. The actual Core Audio COM work
-lives in the small native `WSGM.VolumeControl.dll` helper; the NativeAOT C# shell keeps managed COM
-interop disabled and crosses that boundary with a blittable P/Invoke. The helper returns the real
-post-change percentage and mute state for logging and display.
-
-The handler is deregistered **before Explorer starts** for desktop mode, so there is never a double
-volume step and Explorer regains its normal role immediately.
-
-#### Volume OSD without stealing a game
-
-After a successful command WSGM shows a top-center percentage/mute indicator for two seconds. It is
-topmost but deliberately **non-activating and click-through**: it cannot take focus, consume a tap,
-or trip Steam Input's focus behavior. The value continues to change even when the visual indicator
-is withheld.
-
-The only visual safety gate is Windows' `SHQueryUserNotificationState`:
-
-- `QUNS_RUNNING_D3D_FULL_SCREEN` means a confirmed exclusive Direct3D game — suppress the OSD, so
-  it cannot disturb that presentation mode.
-- `QUNS_BUSY` must **not** suppress it. Steam Big Picture and borderless-fullscreen games commonly
-  report this generic state despite not being exclusive, and the non-activating OSD works normally
-  there.
-- A locked/not-present session or a failed state query also suppresses the visual indicator as a
-  fail-safe.
-
-This is intentionally not a global keyboard hook or raw keyboard interception; it is the shell's
-documented unhandled-app-command path. Device logs identify every received volume command, endpoint
-result, percentage/mute state, and any OSD suppression reason.
+A top-center volume OSD appears for two seconds — topmost but **non-activating and click-through**, so it cannot take focus or disturb a game. The only visual gate is `SHQueryUserNotificationState`: a confirmed `QUNS_RUNNING_D3D_FULL_SCREEN` (true exclusive fullscreen) suppresses the visual; `QUNS_BUSY` must *not* suppress it, because Big Picture and borderless-fullscreen games report it. The volume change itself is always applied.
 
 ---
 
@@ -186,74 +181,82 @@ result, percentage/mute state, and any OSD suppression reason.
 
 **UIPI** (User Interface Privilege Isolation) is the rule that makes elevation a system-design problem: a medium-integrity process cannot send input to, inject into, or take foreground from a high-integrity one.
 
-The reason WSGM elevates at all is **Steam** — or more precisely, what Steam has to be able to do in an elevated world:
+The reason WSGM elevates at all is **Steam**:
 
-- **Steam Input synthesizes input.** If a game (or any focused tool) runs elevated and Steam doesn't, Steam Input's output never reaches it — UIPI silently drops it, and the pad goes dead exactly in the games that need it.
-- **The Steam Overlay injects into the game process.** An unelevated Steam cannot inject into an elevated game, so the overlay simply doesn't appear there.
+- **Steam Input synthesizes input.** If a game runs elevated and Steam doesn't, Steam Input's output never reaches it — UIPI silently drops it, and the pad goes dead exactly in the games that need it.
+- **The Steam Overlay injects into the game process.** An unelevated Steam cannot inject into an elevated game.
 
-Steam has no "run elevated" switch, but Windows elevation is **inherited by child processes** — so WSGM elevates *itself*, and the Steam it launches (and every startup app) inherits that integrity level. One elevation prompt at logon buys a whole session where Steam Input and the Steam Overlay work against elevated windows and games.
+Steam has no "run elevated" switch, but Windows elevation is **inherited by child processes** — an elevated WSGM yields an elevated Steam (and elevated startup apps). The same chain keeps WSGM's own overlay and raw-touch gestures alive over elevated foreground windows. WSGM also detects a Steam install marked "Run as administrator" (`RUNASADMIN` compat flag) and matches its elevation automatically.
 
-The same inheritance chain covers the rest: handheld tools like Handheld Companion need elevation for their virtual-controller/HID driver work anyway, and WSGM matching the integrity level keeps its *own* overlay and raw-touch gestures alive when an elevated window holds focus (an unelevated window can neither receive the digitizer stream over an elevated foreground nor take foreground from it).
+How WSGM *gets* elevated, in order of preference:
 
-Mechanically: if any enabled startup app is marked elevated, WSGM **relaunches itself elevated** at shell start (`Core/SelfElevation.cs`). The unelevated original stays alive as the process Winlogon watches (otherwise AutoRestartShell would endlessly respawn it) and simply waits on the elevated child.
+1. **The logon service** (§1) launches it with the user's elevated **linked token** — silent, no UAC. This is the SeTcbPrivilege exception to the rule below.
+2. The in-process fallback (`Core/SelfElevation.cs`): a `runas` relaunch (one UAC prompt), with the unelevated parent staying alive as the watched process.
 
 ### The de-elevation problem
 
-Elevated processes spawn elevated children — so an elevated WSGM starting Explorer for desktop mode would produce an **elevated Explorer, which breaks UWP**: no touch keyboard, broken store apps, broken shell surfaces. Getting *down* from elevation is genuinely hard:
+Elevated processes spawn elevated children — so an elevated WSGM starting Explorer for desktop mode would produce an **elevated Explorer, which breaks UWP**: no touch keyboard, broken store apps. Getting *down* from elevation is genuinely hard:
 
-- The textbook route — `GetTokenInformation(TokenLinkedToken)` → `CreateProcessAsUser` with the unelevated linked token — **fails with error 1346** (`ERROR_BAD_IMPERSONATION_LEVEL`): using the linked token that way requires `SeTcbPrivilege`, which normal admin processes don't have.
+- The textbook route — `GetTokenInformation(TokenLinkedToken)` → `CreateProcessAsUser` with the unelevated linked token — **fails with error 1346** from user land: it requires `SeTcbPrivilege`, which normal admin processes don't have. (The logon service *does* have it — that's why the same token dance is legal in §1 but not here.)
 - What works: a **one-shot scheduled task** (`Core/UnelevatedLauncher.cs`) with `InteractiveToken` logon and *no* `RunLevel` — the task runs as the logged-in user at medium integrity. Gotchas: the task XML **must be UTF-16** (schtasks rejects UTF-8 XML), and never ship `/NoUACCheck` (EDR products flag it).
-- Windows 11's Explorer usually **de-elevates itself** when launched elevated; WSGM verifies ~5 s after starting it and repairs via the scheduled task only if an elevated Explorer instance is actually present (killing only the elevated instances, and waiting for them to exit before starting the replacement — Explorer's singleton behavior otherwise defeats the repair).
+- Windows 11's Explorer usually **de-elevates itself** when launched elevated; WSGM verifies ~5 s after starting it and repairs via the scheduled task only if an elevated Explorer is actually present.
+
+### The De-elevation command
+
+Some games refuse to *start* elevated at all — and they inherit elevation from Steam, which inherited it from WSGM. Quick access copies the fix as a per-game Steam launch option: `"…\WSGM.Deelevate.exe" %command%`. The elevated wrapper hands the real command to a medium-integrity child through the same scheduled-task mechanism, stays alive for the game's lifetime (so Steam's "running" state and close-from-Steam still work), and preserves the game's arguments, environment, and working directory.
 
 ---
 
 ## 9. Machine settings: change exactly, restore exactly
 
-Game mode wants several machine-level tweaks. The iron rule: **snapshot before the first write, restore the snapshot exactly, survive crashes.** Snapshots persist in `%LOCALAPPDATA%\WSGM\config.json` precisely so a recovery process can restore what a crashed session changed.
+Game mode wants a few machine-level tweaks. The iron rule: **snapshot before the first write, restore the snapshot exactly, survive crashes.** Snapshots persist in `%LOCALAPPDATA%\WSGM\config.json` precisely so a recovery process can restore what a crashed session changed.
 
-- **UAC prompts** (optional, user-consented): `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System` → `ConsentPromptBehaviorAdmin` and `PromptOnSecureDesktop`, both set to `0` to disable prompts, toggled via an elevated one-shot of WSGM itself (`--set-uac-silent` / `--restore-uac`). Original values snapshotted; restore writes them back. `EnableLUA` in the same key is *read* for status display but never written — UAC itself stays on.
-- **Lock-on-wake** (optional): the **CONSOLELOCK** power setting ("require sign-in on wake"), per power scheme, AC *and* DC values individually snapshotted — schemes can genuinely differ, and a flattened restore destroys the user's configuration. Applied via `powercfg` and visible at `HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\{scheme-GUID}\fea3413e-7e05-4911-9a71-700331f1c294\0e796bdb-100d-47d6-a2d5-f7d2daa51f51` → `ACSettingIndex` / `DCSettingIndex` (`fea3413e-…` = "no subgroup", `0e796bdb-…` = CONSOLELOCK). A pre-existing policy override at `HKLM\SOFTWARE\Policies\Microsoft\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51` would silently win, so it's snapshotted too — and only deleted on restore if WSGM created it. The same toggle also sets `HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization` → `NoLockScreen` (previous value remembered, including "absent"). `powercfg` exit codes are checked; "applied" is only logged when it actually applied.
-- **Display scale**: game mode forces 100 % scaling (many handheld titles misbehave under 150–200 % DPI). Implemented via the undocumented-but-stable `DisplayConfigGetDeviceInfo`/`SetDeviceInfo` DPI packets — no direct registry writes; Windows persists the result in its own display database, and WSGM's snapshots live in `config.json`. Original per-display scales are captured, **persisted first, and only then changed** — a crash between "set" and "save" would otherwise strand the user at 100 % forever. Each entry is keyed by the GDI source device name so restore survives monitor topology changes; entries that fail to restore stay persisted for the next attempt.
-- **Slate mode / touch keyboard**: on devices that already expose it, game mode changes `HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl` → `ConvertibleSlateMode` (device posture, which keeps the touch keyboard from popping over full-screen controller UI) and changes `HKCU\Software\Microsoft\TabletTip\1.7` → `TouchKeyboardTapInvoke`. On normal PCs where `ConvertibleSlateMode` was absent, WSGM never creates or deletes it. The pre-WSGM state is snapshotted before any write; recovery and uninstall restore only values WSGM actually changed, never assumed defaults.
+- **UAC prompts** (optional, user-consented): `ConsentPromptBehaviorAdmin` and `PromptOnSecureDesktop` set to `0` via an elevated one-shot (`--set-uac-silent` / `--restore-uac`); originals snapshotted. `EnableLUA` is read for status display but never written — UAC itself stays on. (With the logon service launching WSGM elevated, this toggle matters less than it used to, but elevated actions started *mid-session* still benefit.)
+- **Lock-on-wake** (optional): the per-scheme CONSOLELOCK power setting, AC and DC values individually snapshotted (schemes genuinely differ; a flattened restore destroys configuration), applied via `powercfg` with checked exit codes; a pre-existing policy override is snapshotted too and only deleted on restore if WSGM created it.
+- **Display scale**: game mode forces 100 % scaling (many handheld titles misbehave under 150–200 % DPI), via the undocumented-but-stable `DisplayConfig` DPI packets. Original per-display scales are captured, **persisted first, then changed** — a crash between "set" and "save" would otherwise strand the user at 100 % forever. Entries are keyed by GDI device name so restore survives topology changes.
+- **Device posture / touch keyboard: hands off.** Earlier versions managed `ConvertibleSlateMode` and `TouchKeyboardTapInvoke` to tame the touch keyboard — that turned out to be the wrong layer entirely and is now forbidden: **Windows owns posture**, and the correct fix for game-mode touch features was letting Explorer initialize the session (§1). Current builds only carry a one-time cleanup that restores values older builds changed.
 
-Uninstall runs a dedicated restore pass (`--uninstall-restore`) **before** the config (and its snapshots) is deleted — with one UAC prompt if the HKLM restores need elevation, and a clear log line if that elevation is declined.
+The `StartupToGamingHome = 0` guard (`GamingConfiguration` key) is still written — with Explorer as the boot shell again, the Xbox Full Screen Experience would otherwise compete for the session at sign-in. Snapshotted and restored like everything else.
 
 ---
 
-## 10. Updates without a fight
+## 10. Updates and installation
 
-The installer (Inno Setup, per-user, no admin) has to stop a running WSGM that is probably *the current shell* and possibly *elevated* — an unelevated installer cannot `taskkill` an elevated process.
+The installer (Inno Setup) now **requires administrator rights** — the logon service is machine-wide: its binary lives in Program Files (a SYSTEM-launched exe must never sit in a user-writable directory), and registering/stopping it needs the SCM. The app itself stays per-user in `%LOCALAPPDATA%\WSGM\bin`. This is a deliberate single-user-device tradeoff: run the setup from the account that uses the device.
 
-Solution: WSGM listens on a named, **manual-reset** event (`Local\WSGM.ExitForUpdate`) with an explicit DACL granting Everyone `EVENT_MODIFY_STATE | SYNCHRONIZE`. The installer opens it with exactly those rights and fires `SetEvent` once — releasing **every** listening instance, elevated or not, which then exit gracefully (releasing the Steam Input pin on the way out). The installer waits on the shell mutex disappearing, falls back to `taskkill` for unelevated stragglers, copies files, and restarts WSGM in its previous mode (shell vs. settings, decided by a mutex check taken *before* anything was killed).
+Update ordering is load-bearing (all device-learned):
 
-Two lessons encoded here:
+1. **Stop the service first** (`sc stop`). With the service's watchdog alive, killing WSGM mid-update looks exactly like a crash — the watchdog starts Explorer, and the post-update restart lands in desktop mode instead of game mode. Stopping the service first also frees its binary for replacement.
+2. Signal the named, **manual-reset** event `Local\WSGM.ExitForUpdate` (explicit DACL: Everyone gets `EVENT_MODIFY_STATE | SYNCHRONIZE`). One `SetEvent` releases **every** WSGM instance — including elevated ones an installer could never `taskkill` — and they exit gracefully, releasing the Steam Input lease on the way out. Two lessons encoded here: auto-reset events wake exactly *one* waiter (with shell + settings both running, one survived), and `CreateEventW` on an existing event demands `EVENT_ALL_ACCESS`, which our own restrictive DACL denies — the fallback is `OpenEventW(SYNCHRONIZE)`.
+3. Wait on the shell mutex, `taskkill` stragglers, copy files, re-register the service, and restart WSGM in its previous mode (decided by a mutex check taken *before* anything was killed).
 
-- **Auto-reset events wake exactly one waiter.** With multiple WSGM processes (shell + settings), a single `SetEvent` on an auto-reset event released one of them and left the rest running. Manual-reset + reset-on-next-start is the correct shape.
-- **Mind your DACL vs. your open rights.** `CreateEventW` on an *existing* event demands `EVENT_ALL_ACCESS` — which our own restrictive DACL denies to a second instance, producing `ERROR_ACCESS_DENIED` for our own event. The fallback is `OpenEventW(SYNCHRONIZE)`. Symptom in the field: a settings window that an update couldn't close.
+Upgrading from a shell-registered version migrates automatically: setup restores the snapshotted original `Winlogon\Shell` value, and the next sign-in boots Explorer with the service taking over. Uninstall stops and deletes the service, restores every snapshot, and only then removes files.
 
 ---
 
 ## 11. Memory behavior
 
-A resident shell is judged by its Task Manager number while a game runs. WSGM's framework baseline (Avalonia + Skia + GPU buffers + SDL) idles around 150 MB — not a leak, but not acceptable to sit on either. Avalonia has no supported in-process teardown/re-init of its platform, so "deconstruct the UI when idle" isn't available; instead:
-
-- After boot settles, and a few seconds after each overlay close (cancelled if it reopens), WSGM runs an **aggressive compacting GC followed by `K32EmptyWorkingSet`** (`Core/MemoryTrim.cs`), logging before/after. Device-measured: **166 MB → 1 MB** working set. Trimmed pages soft-fault back on demand; the next overlay open pays a few imperceptible milliseconds.
-- The GC is configured for small-heap behavior: `System.GC.ConserveMemory=9`, no concurrent GC.
-- Commit charge stays higher (virtual reservations) — that's address space, not RAM pressure; resident memory is what competes with the game.
+A resident shell is judged by its Task Manager number while a game runs. WSGM's framework baseline (Avalonia + Skia + GPU buffers + SDL) idles around 150 MB. Avalonia has no supported in-process teardown/re-init, so instead: after boot settles, and a few seconds after each overlay close, WSGM runs an aggressive compacting GC followed by `K32EmptyWorkingSet` (`Core/MemoryTrim.cs`). Device-measured: **166 MB → 1 MB** working set. Trimmed pages soft-fault back on demand; the next overlay open pays a few imperceptible milliseconds. The GC is configured for small-heap behavior (`System.GC.ConserveMemory=9`, no concurrent GC).
 
 ---
 
 ## 12. Recovery: every way out restores everything
 
-The failure philosophy: **the user must always be able to get their desktop back**, and no WSGM crash may leave a machine-level change behind.
+The failure philosophy: **the user must always be able to get their desktop back**, and no WSGM crash may leave a machine-level change behind. The layers, from outermost in:
 
-- `--restore-shell` is the bulletproof manual escape: it runs before logging and before any UI framework init (a corrupt profile must not block it), restores the shell registration, starts Explorer, releases the Steam Input pin, and restores the saved display-scale and slate-mode state.
-- `Panic()` (any unhandled exception in shell mode) does the same — registration first (so AutoRestartShell can't resurrect WSGM beside the desktop), then Explorer, then the restores.
-- The crash-loop breaker (§1) is the automatic version.
-- The Steam Input pin release fires on **every** one of these paths unconditionally (§4).
-- Corrupt `config.json` is preserved as `config.bad.json` rather than silently overwritten — it contains the snapshots recovery depends on. Explicit JSON `null`s are normalized after load so a hand-edited config can't crash the shell before its recovery handlers are armed.
+- **The service watchdog** (§1): WSGM died dirty and no Explorer exists → Explorer is started. This works even when WSGM never got far enough to defend itself.
+- **Fail-open transitions** (§2): Explorer refusing to exit never yields a half game mode.
+- **The crash-loop breaker** (§1): repeated boot failures disarm the game-mode boot itself.
+- **`Panic()`** (any unhandled exception in shell mode): tears down the tray host, starts Explorer if absent, restores display scale, releases the lease.
+- **`--restore-shell`** is the bulletproof manual escape: it runs before logging and before any UI framework init (a corrupt profile must not block it), disables the game-mode boot, restores a legacy shell registration if one exists, starts Explorer, and restores saved display scales.
+- The Steam Input lease needs no cleanup path at all — it's pipe-backed and dies with the process (§4).
+- Corrupt `config.json` is preserved as `config.bad.json` rather than silently overwritten — it contains the snapshots recovery depends on.
 
-And underpinning all of it: **the log file is the test harness.** Real testing happens on a device the developer doesn't have physical access to, via pasted `%LOCALAPPDATA%\WSGM\wsgm.log` files. Every decision path logs a distinctive line (`Gamepad added:`, `Steam Input pinned/released`, `Boot splash shown.`, `Memory trimmed (...): X -> Y MB`, `Explorer is running unelevated (self-demotion worked)`, ...) — if a behavior can't be diagnosed from a pasted log, it can't be maintained.
+And underpinning all of it: **the log file is the test harness.** Real testing happens on a device the developer doesn't have physical access to, via pasted `%LOCALAPPDATA%\WSGM\wsgm.log` (and `%ProgramData%\WSGM\wsgm-service.log`) files. Every decision path logs a distinctive line (`Requesting orderly Explorer exit (pid …)`, `Steam Input lease acquired/released`, `Explorer readiness: … settling …`, `Memory trimmed (...): X -> Y MB`, `Tray host created (… WM_COPYDATA filter …)`, …) — if a behavior can't be diagnosed from a pasted log, it can't be maintained.
+
+### A note on the runtime
+
+WSGM ships as a **NativeAOT** single executable (plus native sibling DLLs): no .NET install required, fast cold start, small footprint. That choice constrains everything else — P/Invoke via `LibraryImport` with blittable types only, **no COM interop** (hence the native volume helper), no reflection-dependent packages, and SDL3 bindings chosen specifically for being plain DllImport. The logon service is a second, tiny NativeAOT exe built on the raw SCM API for the same reason.
 
 ---
 
@@ -261,7 +264,7 @@ And underpinning all of it: **the log file is the test harness.** Real testing h
 
 **Supported and tested: Windows 11 (build 22000+).** The installer enforces this, and it is the only place the full stack is device-verified.
 
-The *theoretical* floor, derived from the APIs in use: the touch stack — raw-input observation of the HID digitizer and the `WM_POINTER` promotion pipeline our ghost-click defense targets — has existed since **Windows 8**, so touch is not the limiting factor. What actually pulls the floor up is the runtime: **.NET 9 NativeAOT requires Windows 10 version 1607+**, **SDL3 officially supports Windows 10+**, and the undocumented DisplayConfig DPI-scaling packets are only known-good from Windows 10 1607 onward. So the theoretically-reliable minimum is **64-bit Windows 10, version 1607 or later** — minus two Windows 11-specific behaviors that degrade gracefully there: Explorer's self-de-elevation doesn't exist on Windows 10 (WSGM's scheduled-task repair carries the full load), and the Xbox `GamingConfiguration` key simply doesn't exist (harmless no-op). To be explicit: *untested* territory — supported means Windows 11.
+The *theoretical* floor, derived from the APIs in use: the touch stack has existed since Windows 8, so touch is not the limiting factor. What pulls the floor up is the runtime: .NET 9 NativeAOT requires Windows 10 1607+, SDL3 officially supports Windows 10+, and the undocumented DisplayConfig DPI packets are only known-good from Windows 10 1607 onward. Two Windows 11-specific behaviors degrade on older builds: Explorer's self-de-elevation doesn't exist on Windows 10 (the scheduled-task repair carries the full load), and the Xbox `GamingConfiguration` key simply doesn't exist (harmless no-op). To be explicit: *untested* territory — supported means Windows 11.
 
 ---
 
