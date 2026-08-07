@@ -107,7 +107,7 @@ Things that do **not** work (all tried):
 
 What shipped instead is the **Steam Input Lease** (`native/SteamInput/` — a Rust library with a C ABI, designed and written for WSGM): while a lease is held, an injected gate **blocks controller access inside `steam.exe` itself**, leaving the physical device readable by WSGM directly (via SDL) — without changing Steam's active layout, profile, or anything the user configured.
 
-The rules that make it safe (encoded in `Core/SteamInputBlocker.cs` and CLAUDE.md invariant #1):
+The rules that make it safe (encoded in `Core/SteamInputBlocker.cs`):
 
 - **Scoped to the overlay/taskbar lifetime.** Acquired before a focused WSGM surface opens, released after the last one closes — never held while the user is actually in Big Picture or a game.
 - **Crash-proof by construction.** The lease is an open named-pipe connection; if WSGM dies, Windows closes the pipe and the gate releases itself. No recovery path has to remember to clean it up.
