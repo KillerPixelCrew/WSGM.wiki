@@ -67,6 +67,33 @@ The splash (`Shell/BootSplash.cs`) is a fullscreen, borderless, topmost cover wi
 1. **Big Picture's UI is Chromium (steamwebhelper), and CEF *suspends rendering* while its window is fully occluded.** An early version kept the opaque splash over BP for a comfortable 1.5 s after detecting it — and the BP intro video initialized under the cover and stayed **black** (audio playing, no picture). The fix: begin the fade **immediately** on detection; the first fade tick drops the alpha below opaque, which lifts CEF's occlusion state. This is also why the takeover accelerates when BP appears under the cover.
 2. **Don't touch Steam during its intro.** Firing `steam://open/bigpicture` as a "focus handoff" after the splash closed reliably killed the intro video. Steam takes the foreground by itself; the splash just needs to get out of the way.
 
+### The splash is a customization engine
+
+Everything above is about the splash's *job*. What it *looks like* is entirely yours: the whole cover is rendered from the `Splash` section of `config.json` (`Core/AppConfig.cs` → `Shell/BootSplashWindow.axaml.cs`), and WSGM puts no branding of its own on it.
+
+- **Text** — a title plus an optional caption, each with its own colour and font size; the whole text block can be switched off.
+- **Spinner** — twelve styles: the in-repo rotating ring, an in-repo sweep line travelling along the top or bottom screen edge, nine modes from LoadingIndicators.Avalonia, and `Off`, which also skips creating the animation timer.
+- **Background** — a fill colour, an optional full-screen image, an optional radial vignette.
+- **Logo** — an image bounded by a maximum edge length, aspect ratio preserved.
+- **Placement, independently per element** — text, spinner and logo are each positioned by a nine-grid anchor plus edge padding (the portable option, since it adapts to any panel), by absolute logical coordinates (device-specific), or — spinner and logo only — *with the text*, riding inside the text stack wherever that lands.
+
+Presets prefill the whole set (`Shell/SplashPresets.cs`), a full-screen preview renders the *unsaved* editor state through the same window class the boot path uses, and a finished look exports to a single `.wsgmsplash` file another user can import. The editor lives on Settings' Appearance page (§5). A missing or unreadable image is skipped with a logged warning rather than failing the cover: the splash's one job is to be on screen at sign-in, and a broken decoration must never cost that.
+
+### Splash themes are untrusted input
+
+A `.wsgmsplash` is a zip archive that arrives from strangers, so `Core/SplashTheme.cs` treats it as hostile from the first byte. Each defence exists because the obvious version of it is not enough:
+
+- **Entry names are whitelisted** to exactly `splash.json`, `logo.<ext>` and `background.<ext>` — and the test is *"the name must equal its own file name"*, not *"the name must not contain a separator"*. A drive-relative name like `D:logo.png` contains no separator at all, yet it is rooted on Windows, and `Path.Combine` **discards** the directory in front of a rooted path — extraction would land wherever that drive's current directory points. The stricter formulation rejects separators, roots and volume-relative forms in one comparison; a full-path containment check sits behind it as belt and braces.
+- **Decompression is bounded by a counted copy**, per entry and in total — not by the sizes the archive declares. A zip's central directory can lie; screening the declared sizes only filters the honest archives.
+- **Image paths inside the JSON are never passed through.** Each one is replaced by the file this import actually extracted, or by `""` when the archive bundled no such entry. Settings thumbnails those paths the instant an import lands, so a theme carrying `\\attacker\share\x.png` would otherwise make the machine reach out to a remote host with no user action at all.
+- **Declared pixel dimensions are checked from the file header before anything decodes** (`Core/ImageHeader.cs` — a dependency-free PNG/JPEG/BMP header reader). Byte caps bound only the *encoded* size: a few kilobytes of PNG can declare 60000×60000 pixels, and `new Bitmap(path)` commits the multi-gigabyte pixel buffer before any code gets a chance to object. Implausible declarations are refused outright; everything else is decoded scaled, on the Settings thumbnail path and on the boot path alike. The header is only what a file *claims* — a lying one simply fails the decode, which every call site already catches — but that is enough to stop an unbounded allocation being made on a file's say-so.
+- **Text and colour strings are length-capped and every numeric field is clamped** to the exact bounds the Appearance editor enforces (`Core/ConfigStore.NormalizeSplash`, shared by config load and theme import). The editor can never produce `"SpinnerSize": 2147483647`; a shared theme or a hand-edited `config.json` can, and the boot cover is the one surface that must not fail to lay out. Over-long strings are truncated rather than rejected — losing a whole theme, images and all, over one field would be the worse outcome.
+- **Imports stage into a fresh temp directory**, never over the live splash assets, which only a later Save materializes. The staging directory is *owned* for the lifetime of the Settings window that made the import — an ownership marker file held open with no sharing at all. The shell opens Settings in-process and more than one window can be open, so a second window's cleanup sweep must not delete a first window's not-yet-saved import; a file name or a timestamp cannot tell "still on screen somewhere" from "nobody will ever look at this again", an open handle can. Windows closes that handle when the process dies, so no directory can become immortal either.
+
+### Saving splash images: two phases
+
+Picked images are copied into WSGM's own splash folder so the boot cover never depends on the originally picked file staying put (a removable drive, a cleared Downloads folder). That copy is a two-phase transaction (`Core/SplashAssets.cs`): phase one stages each image as a GUID-named sidecar beside the live file; phase two — only after the config write that points at it succeeded — promotes the sidecars with same-directory `File.Move`s. Doing it the other way round is exactly what this prevents: replace the images first and a failed config write leaves the persisted config naming an image that was already overwritten, or that never landed at all. The slow half runs *outside* the cross-process config lock (a picked image can be tens of megabytes, and the per-transaction GUIDs make two concurrent savers unable to collide), so only `Load → Save → Commit` is serialized. A slot that could not be promoted is **reported**, not merely logged, so the save puts the previously persisted path back instead of claiming a success it did not achieve.
+
 ### Startup apps
 
 Companion tools (Handheld Companion, RTSS, …) are launched before Steam, each optionally elevated and optionally auto-relaunched if it dies mid-session (`Shell/StartupAppWatcher.cs`). *Device-learned:* apps launched a few hundred milliseconds into a fresh session — right after a DPI change broadcast — can hang on startup; a configurable delay before the first app (default 3 s) plus a stagger between apps lets things settle. Since Explorer now genuinely runs at sign-in, Windows' own autostart entries fire too — WSGM skips its own startup entries whose process is already alive, so nothing double-launches.
@@ -123,6 +150,15 @@ The same machinery has a user-facing sibling: quick access copies a per-game Ste
 
 A Steam-QAM-style panel slides in from the right edge (`Overlay/`), leaving the game visible. Opened by gamepad chord, keyboard hotkey, or touch edge-swipe.
 
+### Three tabs, and the shoulder buttons that cycle them
+
+Earlier versions listed every action flat. The panel now carries a tab strip under its header (`Overlay/OverlayWindow.axaml`) with three groups: **Session** (Big Picture, desktop mode, leave Big Picture, quit Steam), **Tools** (Settings, Task Manager, and the two copyable Steam launch-option commands from §4 and §8) and **Power** (sleep, restart, shut down). Four mechanics are worth naming, because each of them is a rule the rest of the UI follows too:
+
+- The three panels are **always alive** and toggled by visibility — never rebuilt on selection. A rebuild would destroy the button sitting under the gamepad cursor, the same reason the taskbar reconciles its tiles in place (§6).
+- **LB/RB cycle the tabs, wrapping at both ends.** They arrive as two optional callbacks on `Input/GamepadNavigation.cs` (`tabPrevious`/`tabNext`), so the shoulder buttons stay unhandled in any window that does not wire them. Button events are edge-triggered, so one physical press is exactly one tab step.
+- **The panel always reopens on Session.** The reset hangs off window activation, which covers both a fresh open and a re-summon (hotkey or swipe) of a panel still standing on another tab.
+- **A tab switch lands focus on the new tab's first row.** Without it, the next D-pad press falls back to the window's first focusable element — the header's close button, which is not what the user was reaching for.
+
 ### Focus model
 
 The overlay **takes focus deliberately**, Game-Bar-style — the game stops receiving input while the panel is open. This is only viable *because of the Steam Input Lease* (§4): with the lease held, the pad remains readable even though a non-game window has focus. Without it this design is impossible — that's the dependency chain that makes everything hang together.
@@ -146,16 +182,42 @@ Dismiss-on-deactivate is the obvious implementation and it's wrong here: app-cyc
 
 Game mode forces 100 % display scaling while the desktop typically runs 125–200 % (§9), so WSGM's surfaces upscale themselves to the desktop DPI to stay touchable. *Device-learned:* the scale factor must come from **the window's own DPI** (`DesktopScaling`), not from Avalonia's screens cache — that cache only refreshes when an Avalonia window is alive to receive the display-change message, and during a mode switch WSGM is headless. The stale cache made the overlay keep its desktop size after returning to game mode.
 
+### One accent, every surface
+
+The UI accent colour is user-configurable (`Themes/AccentPalette.cs`), and applying it is two things at once: FluentAvalonia's `CustomAccentColor` is set so the theme regenerates its own shade ramp, and WSGM's `Hc*` accent tokens are shadowed in `Application.Resources`, which every `DynamicResource` consumer re-resolves live. It is applied in three places — at application start, before any window exists, so every mode paints the right colour from the first frame; when Settings saves; and from the shell's `config.json` watcher, so saving from a Settings window recolours the running shell's panel and taskbar without a restart.
+
+Two details that are not cosmetic. The accent is forced fully opaque, because a translucent global accent is never composited as authored anyway and a low alpha would corrupt the next decision. And the **foreground drawn on top of the accent is chosen by relative luminance**: black wins over white when its WCAG contrast ratio against the accent is the higher of the two, which reduces to a luminance threshold. Users pick pale accents; the labels on them have to stay readable without anyone hand-tuning a second colour.
+
+Settings itself was rebuilt on the same idiom: five always-alive pages (System, Steam, Startup, Quick access, Appearance) behind the same bumper-cyclable tab strip, in a dense two-column layout with a status strip along the bottom. The Appearance page is where the splash editor, its full-screen preview, its theme import/export (§2) and the accent picker live.
+
 ---
 
 ## 6. The game-mode taskbar and the tray host
 
-A bottom-edge swipe in game mode opens a thin, centered icon strip of the switchable windows plus system-tray icons (`Overlay/TaskbarWindow`, `Shell/TrayHost.cs`). Two pieces make this work in a session without Explorer:
+A bottom-edge swipe in game mode slides up a full-width bar spanning the primary display's bottom edge (`Overlay/TaskbarWindow.axaml`, `Shell/TrayHost.cs`). Three zones: a **WSGM button** on the left that opens quick access; the **open-window tiles** in the middle (fixed 44 px, an accent underline under the active window, dimmed while it is minimized), starting right after that button and staying put as windows come and go; and a **status cluster** on the right — tray icons, Wi-Fi, Bluetooth, battery, and the clock over the date.
+
+Two pieces make this work in a session without Explorer:
 
 - **WSGM hosts its own `Shell_TrayWnd`.** `Shell_NotifyIcon` finds "the tray" by window class name — game mode has no Explorer taskbar, so without a stand-in, apps that close to the tray simply lose their icons. `TrayHost` registers a window class literally named `Shell_TrayWnd` (plus the `TrayNotifyWnd` child), parses the `WM_COPYDATA` wire format, and broadcasts `TaskbarCreated` so running apps re-register their icons.
 - **The UIPI gate:** WSGM usually runs elevated (§8), and an *unelevated* app's `Shell_NotifyIcon` message is silently dropped by UIPI at an elevated window — unless `ChangeWindowMessageFilterEx(WM_COPYDATA, MSGFLT_ALLOW)` is applied to the tray window. No shipped replacement shell runs elevated, so this gate is WSGM-specific and took its own device round to find.
 
 Hard rule: WSGM's tray host and Explorer's taskbar must **never coexist** (two `Shell_TrayWnd` windows fight over `FindWindow` and icons land unpredictably). The host is destroyed before Explorer starts for desktop mode and recreated only after Explorer verifiably exited — which is precisely why §2's exit *waits* for the processes to be gone instead of fire-and-forgetting. Tile refreshes reconcile in place; a wholesale rebuild would destroy the focused button under the gamepad cursor.
+
+### Why both icon strips scroll
+
+The bar's grid is `Auto,*,Auto`, and both variable-length strips are bounded inside it. That shape is a correction, not a preference.
+
+The tile strip used to be the `Auto` column between two star columns: it was measured first and took whatever it asked for, so a session with enough open windows grew the middle zone past the bar and pushed the home button and the whole status cluster off screen — roughly 18 tiles is enough at 1280×800 logical pixels, and 1280×800 (a Steam Deck) is WSGM's supported floor, with game mode forcing 100 % scaling (§9) so nothing shrinks to make room. The two fixed zones are now measured first and the tiles live in the single star column, bounded by whatever is left; past that they scroll horizontally and keep their fixed size at every count.
+
+The tray strip has the same problem for the same reason — its length is not WSGM's to control, because the `Shell_TrayWnd` host collects whatever the running apps decide to register — so it is bounded too, at a fraction of the bar's inner width, and scrolls inside that budget. It keeps its **own** viewport rather than sharing the tiles' one: a shared viewport would make the tray's on-screen position depend on how many windows are open, and a busy session could push the tray out of sight behind the app tiles entirely. Everything to the right of it — the radio buttons, the battery, the clock — is fixed-size and therefore always fully visible and hittable, which is the entire point of the budget. The cost is width the tile strip does not get, which the tiles absorb by scrolling, which they already do.
+
+Controller focus is scrolled into view explicitly in both strips: `Focus(Directional)` does not raise `RequestBringIntoView` on its own, so a tile that had scrolled out of its viewport would otherwise take focus invisibly.
+
+### What the status cluster reads
+
+`Shell/SystemStatus.cs` feeds the right zone from a 1-second UI-thread timer: clock and date from the system clock; battery from `GetSystemPowerStatus`, with the indicator hiding itself entirely when there is no system battery or the driver reports the "unknown" markers (a desktop or DIY Steam Machine shows no battery rather than a wrong one); and Wi-Fi state from the flat `wlanapi` (`WlanOpenHandle`/`WlanEnumInterfaces`, no COM or WinRT — see §12 on the runtime). The interface list is walked over **every** record and reports connected when *any* interface is, so a disconnected onboard adapter cannot mask a connected USB one. The Wi-Fi read runs every fifth tick: it opens a WLAN handle, and an icon tint does not need one per second. Any failure — service down, no adapter, missing DLL — degrades to "state unavailable" and a neutral button.
+
+Be plain about what those two buttons are today: **they show state, they do not control the radios.** Tapping either opens a flyout that says exactly that. Bluetooth does not even show state — reading the soft-radio state requires WinRT/COM, which this NativeAOT build deliberately excludes (§12) — so it reports "State unavailable" and renders neutral. Actual radio control is a later feature; the buttons and flyouts are the groundwork for it.
 
 ---
 
@@ -268,4 +330,4 @@ The *theoretical* floor, derived from the APIs in use: the touch stack has exist
 
 ---
 
-*Everything above is as shipped and device-verified at the time of writing. If you're building a launcher shell, an overlay, or anything that fights Steam Input for a controller — take what you need. That's why this page exists.*
+*Everything above is as shipped at the time of writing; the mechanisms marked **device-verified** are the ones that were proven the hard way on real hardware. If you're building a launcher shell, an overlay, or anything that fights Steam Input for a controller — take what you need. That's why this page exists.*
