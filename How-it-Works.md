@@ -267,6 +267,15 @@ Elevated processes spawn elevated children — so an elevated WSGM starting Expl
 
 Some games refuse to *start* elevated at all — and they inherit elevation from Steam, which inherited it from WSGM. Quick access copies the fix as a per-game Steam launch option: `"…\WSGM.Deelevate.exe" %command%`. The elevated wrapper hands the real command to a medium-integrity child through the same scheduled-task mechanism, stays alive for the game's lifetime (so Steam's "running" state and close-from-Steam still work), and preserves the game's arguments, environment, and working directory.
 
+Four things all had to be right for this to actually work once Steam is elevated — each was a separate device-learned failure, and only all four together make it go:
+
+- **It must be a console app, not a windowless GUI.** A `WinExe` (no console window) launch wrapper is treated by Steam as a *game* and gets Steam Input hooked into it, which kills it before it can even log. The wrapper — like the Steam Input Lease helper — is a **console subsystem** exe on purpose; the CLI window it flashes is the price of not being mistaken for a game.
+- **The IPC pipe must be granted to the user SID, not `CurrentUserOnly`.** The elevated parent talks to its medium child over a named pipe. .NET's `PipeOptions.CurrentUserOnly` grants the pipe to the token's *owner* — and for an **elevated** admin that owner is `BUILTIN\Administrators`, a deny-only SID in the child's filtered medium token, so the child's connect fails "Access is denied." The pipe is created with an explicit ACL granting `WindowsIdentity.User` instead, which is enabled in both tokens.
+- **The child launches the game with `__COMPAT_LAYER=RunAsInvoker`.** Many of these targets carry a `RUNASADMIN` compatibility flag or an admin-requesting manifest, and a *medium* `CreateProcess` — which is what a de-elevated child must use — fails such a target with `ERROR_ELEVATION_REQUIRED` (740), because `CreateProcess`, unlike `ShellExecute`, cannot elevate. `RunAsInvoker` tells Windows' compatibility engine to drop the elevation requirement and run the target at the caller's (medium) integrity — which is exactly the de-elevation intent.
+- **Non-Steam (custom) shortcuts need a different field.** For a normal Steam title the launch option above works. For a **custom / non-Steam shortcut**, Steam quietly ignores an exe-replacement launch option and runs the original target anyway (it even mangles the command line, so the wrapper never starts). There, put `WSGM.Deelevate.exe` in the shortcut's **Target** and the real program's path in **Launch arguments**.
+
+Because all of this only matters when Steam is genuinely elevated, the path lay dormant for a long time — a non-elevated Steam launches the game directly and never touches the pipe or the compat layer at all.
+
 ---
 
 ## 9. Machine settings: change exactly, restore exactly
