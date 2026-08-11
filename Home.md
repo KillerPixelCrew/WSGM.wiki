@@ -9,9 +9,12 @@ see the desktop when you ask for it.
   service that boots game mode while Explorer stays the registered Windows shell, the
   Steam Input Lease, the quick-access panel's tabs and focus model, the game-mode
   taskbar, the boot splash as a customization engine (and why shared splash themes are
-  treated as hostile input), the configurable accent, touch observation, elevation and
-  de-elevation, exact-restore of machine settings, updates, memory, and recovery.
-  The hard-won mechanisms are marked device-verified and documented so others can
-  build on them.
+  treated as hostile input), Wi-Fi/Bluetooth control from an unpackaged shell, audio
+  endpoints and Safe Eject, the Steam CEF bridge and everything built on it — live
+  library add, drive formatting with the contentid identity rule, library tabs injected
+  into Steam's own tab strip, the card badge, the SteamGridDB artwork changer — plus
+  touch observation, elevation and de-elevation, exact-restore of machine settings,
+  updates, memory, and recovery. The hard-won mechanisms are marked device-verified
+  and documented so others can build on them.
 - [Releases](https://github.com/NightHammer1000/WSGM/releases) — installer downloads.
 - [README](https://github.com/NightHammer1000/WSGM#readme) — install and usage.

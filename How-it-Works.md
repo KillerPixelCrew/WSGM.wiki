@@ -217,7 +217,7 @@ Controller focus is scrolled into view explicitly in both strips: `Focus(Directi
 
 `Shell/SystemStatus.cs` feeds the right zone from a 1-second UI-thread timer: clock and date from the system clock; battery from `GetSystemPowerStatus`, with the indicator hiding itself entirely when there is no system battery or the driver reports the "unknown" markers (a desktop or DIY Steam Machine shows no battery rather than a wrong one); and Wi-Fi state from the flat `wlanapi` (`WlanOpenHandle`/`WlanEnumInterfaces`, no COM or WinRT — see §12 on the runtime). The interface list is walked over **every** record and reports connected when *any* interface is, so a disconnected onboard adapter cannot mask a connected USB one. The Wi-Fi read runs every fifth tick: it opens a WLAN handle, and an icon tint does not need one per second. Any failure — service down, no adapter, missing DLL — degrades to "state unavailable" and a neutral button.
 
-Be plain about what those two buttons are today: **they show state, they do not control the radios.** Tapping either opens a flyout that says exactly that. Bluetooth does not even show state — reading the soft-radio state requires WinRT/COM, which this NativeAOT build deliberately excludes (§12) — so it reports "State unavailable" and renders neutral. Actual radio control is a later feature; the buttons and flyouts are the groundwork for it.
+Those two buttons are full radio control panels now — Wi-Fi networks and Bluetooth pairing, built on a native helper that owns the WinRT/COM calls this NativeAOT process cannot make itself. That system earned its own section: §13. The status cluster also grew an **eject tile** (present only while removable storage is) and an **audio panel** — §15 and §14.
 
 ---
 
@@ -319,6 +319,166 @@ And underpinning all of it: **the log file is the test harness.** Real testing h
 ### A note on the runtime
 
 WSGM ships as a **NativeAOT** single executable (plus native sibling DLLs): no .NET install required, fast cold start, small footprint. That choice constrains everything else — P/Invoke via `LibraryImport` with blittable types only, **no COM interop** (hence the native volume helper), no reflection-dependent packages, and SDL3 bindings chosen specifically for being plain DllImport. The logon service is a second, tiny NativeAOT exe built on the raw SCM API for the same reason.
+
+---
+
+## 13. Radio control: Wi-Fi and Bluetooth without a package manifest
+
+The taskbar's Wi-Fi and Bluetooth buttons open real control panels (`Overlay/RadioWindow.axaml.cs`, `Shell/RadioManager.cs`). Getting there meant threading a needle: **each radio task has exactly one API that works from an unpackaged Win32 shell, and it's a different one each time.**
+
+- **Radio power** (on/off) is WinRT-only: `Windows.Devices.Radios` is *the* documented way to turn a radio itself off, as opposed to disabling the network adapter — and it works unpackaged (Chromium drives Bluetooth exactly this way). Two catches: enumeration returns radios only when the process architecture matches the OS (WSGM must never build AnyCPU), and `SetStateAsync` is gated by the "Allow apps to control device radios" privacy setting — reading state never is.
+- **Wi-Fi scanning/joining** is Win32-only: WinRT's `WiFiAdapter.RequestAccessAsync` is documented to always return `DeniedBySystem` without a `wiFiControl` package capability, and an unpackaged shell has no manifest to declare it in. So the Wi-Fi side sits on flat `wlanapi` — the API `netsh wlan` itself uses.
+- **Bluetooth discovery/pairing** is WinRT-only, and not by preference: the Win32 Bluetooth API doesn't find LE devices at all, and the venerable 32feet.NET fails three ways (its `PowerOff` doesn't power anything off, its WinRT path needs a `CoreWindow` that doesn't exist under Avalonia, and its confirm handler auto-accepts pairings without asking).
+
+The NativeAOT shell keeps COM/WinRT interop disabled (§12), so all of this lives in a **native Rust helper** (`native/Radio/` → `WSGM.Radio.dll`) behind a flat C ABI — the `windows` crate, not `windows-sys`, because only the former has WinRT support. The managed side is pure `LibraryImport` with hand-decoded records from documented byte offsets, which keeps the AOT publish free of marshalling and makes the layouts unit-testable from synthetic buffers.
+
+### The pairing bug that survives a process restart
+
+The single nastiest device-verified finding in the codebase: **completing a Bluetooth pairing deferral from an STA thread returns S_OK and hangs the Windows Device Association Service system-wide.** The ceremony never finishes, and every later pairing attempt for that device fails with `OperationAlreadyInProgress` — *surviving WSGM restarts and radio toggles, until reboot*. (Chromium's `bluetooth_pairing_winrt.cc` documents the same quirk.) Avalonia's UI thread is an STA, so the helper answers every ceremony on its own MTA worker thread, and a timed-out pairing **cancels the OS-side operation** rather than abandoning it — an abandoned `PairAsync` keeps running inside the service, where it outlives the process that started it.
+
+More pairing rules encoded the hard way: the offered ceremony set is `ConfirmOnly | ProvidePin | ConfirmPinMatch` — deliberately *not* `DisplayPin` together with `ProvidePin`, because Windows then picks DisplayPin and the pairing fails (a retry offers DisplayPin alone for the keyboards that need it). Rejection is expressed by completing the deferral *without* accepting; there is no explicit Reject. And discovery keeps running through the whole ceremony on purpose, the way the Windows applet does it — stopping the watcher before `PairAsync` made every attempt fail instantly.
+
+### Enumeration is expensive; watchers are not
+
+`GetRadiosAsync` walks every radio driver on the machine and costs *seconds* on some hardware — repeating it per status tick made the panel take ten seconds to show anything. The radio *objects* are cached for 30 s (only the lookup — cached objects keep answering `State()` after a second adapter appears, so trusting them forever loses the new radio), and state aggregates across **all** radios of a kind with On > Off > Disabled precedence — a handheld with built-in Bluetooth plus a USB adapter has two, and picking one made the tile flip between polls. Device *discovery* is push, not poll: the blocking Bluetooth enumeration takes ~30 s to first result, a `DeviceWatcher` reports the first device in about 10 ms. One AQS subtlety with teeth: the filters query `System.Devices.Aep.*` properties, which only exist on association endpoints — the plain `FindAllAsync` overload searches device *interfaces* and silently returns nothing.
+
+### Joining a Wi-Fi network is a minefield
+
+`wlanapi` will happily install a profile that can never connect, so the connect path is defensive at every step: profiles are authored per what the AP *advertises*, not preference-ordered (a WPA2/AES profile authored for a WPA/TKIP network installs cleanly and never connects); profile names are de-conflicted by reading each existing profile's XML (Windows silently creates "⟨SSID⟩ 2" on a name clash, and a connect keyed on the SSID then matches nothing); profiles are written **all-user** (`dwFlags = 0`), because a user-scope profile fails `WlanConnect` with `PmVerifyProfileAccess` and is invisible to the normal Windows network list; the connect-verdict watcher is armed *before* `WlanConnect`, whose return only means the request was accepted; and rollback only ever deletes profiles this call authored — the user's stored credentials are not ours to delete. Networks are identified by raw SSID bytes (the text form is lossy), and an ambiguous match refuses rather than handing the typed password to an access point the user never selected. On Windows 11 24H2+, a denied Wi-Fi scan (`ERROR_ACCESS_DENIED`) means the **location-consent gate**, and the panel says so — it is not a permissions problem elevation can solve. The consent store under `CapabilityAccessManager` is read as a diagnostic only, never as a predicate: a test machine read `radios = Deny` while `RequestAccessAsync` still returned `Allowed`.
+
+Because the only test device is reachable through pasted logs, the system ships **two probes**: `WSGM.RadioProbe.exe` (Rust, read-only by default — the pairing probe *declines* every ceremony question, proving the prompt path works without changing the machine) and `--radio-probe` in WSGM itself, which tests the one thing the Rust probe can't: whether the managed binding and its NativeAOT callbacks survive the AOT publish, elevated, in a session with no Explorer.
+
+---
+
+## 14. Audio: endpoints, the OSD, and an 80-millisecond blob
+
+§7 covers *why* WSGM handles the volume keys in game mode (no Explorer, no shell handler). The audio system around that grew into its own surface (`Shell/AudioManager.cs`, `Overlay/AudioWindow.axaml.cs`, `native/VolumeControl/` → `WSGM.VolumeControl.dll`):
+
+- The native helper owns every Core Audio COM call (`IMMDeviceEnumerator`, `IAudioEndpointVolume`) — and, for **switching the default output/input device**, a hand-declared `IPolicyConfig` vtable: the undocumented-but-stable shell-facing interface the Windows sound UI itself uses. A switch sets all three roles (console, multimedia, communications) in order. The ABI is guarded by a `static_assert` on the record size so a mismatched DLL fails the build, not the user.
+- Volume steps use the endpoint's own step table (`VolumeStepUp/Down`), not a hardcoded percentage.
+- The manager polls volume every second but **enumerates endpoints only every fifth tick** — volume is cheap, enumeration is not — and reconciles rows in place so a periodic refresh cannot destroy an open combo box under the gamepad cursor. Revision tokens make sure a stale snapshot can never overwrite a slider the user just moved, and a coalescing single worker means a dragged slider never queues N native calls.
+- The **feedback cue** is an 80 ms synthesized two-tone "blob" (winmm `waveOut`, faded at both ends so repeated ticks never click) — deliberately not a wav asset and deliberately *non-blocking*: if the prewarmed stream isn't ready, the cue is dropped and the volume command stays instant. A `WAVE_MAPPER` stream stays glued to the endpoint it opened against, so the stream is rebuilt whenever the default endpoint changes — including changes made *outside* WSGM, which the enumeration tick detects.
+
+---
+
+## 15. Safe Eject: two kinds of removable, two very different ejects
+
+Explorer's "Safely Remove Hardware" tray icon does not exist in game mode — and WSGM's whole reason to exist is card switchers pulling game libraries. `Shell/RemovableDriveManager.cs` + `Interop/NativeStorage.cs` (cfgmgr32/kernel32 only — no COM, no WMI, NativeAOT-legal; devnode discovery via the cfgmgr32 interface list rather than SetupAPI's variable-size detail structs, decoded by span readers that are unit-testable from synthetic buffers).
+
+The load-bearing distinction is **what kind of removable something is**, read from `IOCTL_STORAGE_GET_HOTPLUG_INFO`:
+
+- **Hot-pluggable device** (USB stick, USB HDD/SSD) → PnP device eject: `CM_Request_Device_EjectW`, aimed by walking up to four devnode ancestors for one with `CM_DEVCAP_REMOVABLE` — for USB storage that is the USB device *above* the USBSTOR disk, and ejecting the disk node itself commonly fails. One row per **device**, because the eject takes every partition at once and per-partition rows would invite a doomed second try.
+- **Removable media in a non-removable device** (microSD in a built-in reader) → media-level sequence: `FSCTL_LOCK_VOLUME` → `FSCTL_DISMOUNT_VOLUME` → eject-media, one row per **volume** (a multi-slot reader ejects each card on its own). The lock *is* the open-files check. The final motorized-eject IOCTL is best-effort — most readers have none — the lock and dismount are what makes the card safe to pull. **A device-level eject here would disable the reader itself until reboot** — this is why the classification exists.
+
+Vetoes are first-class: three retries at 500 ms clear transient holders (the indexer, Defender), and a persistent veto is *named* — the vetoing module or service goes straight into the row's message. Device-verified while building the card systems: **Steam holds no idle handles on library volumes** — eject vetoes appear only during an active download or install, so "a running game or an active Steam download may have files open" is the honest generic message. One self-inflicted veto had to be designed away: WSGM's own card watcher holds directory handles on the cards (§19), and `FSCTL_LOCK_VOLUME` fails while *any* other handle is open — the watcher stands down before every eject and every format.
+
+Idle cost is controlled by a **2-second signature poll**: a cheap fingerprint (letter + drive type + readiness per drive) decides whether the expensive enumeration — which opens device handles — runs at all. The fingerprint catches arrivals, removals, *and* a card slipped into an already-present reader slot (same letter, readiness flips). System-disk exclusion is belt and braces: an internal disk already fails the hotplug classification, but a **USB-attached boot drive would not** — so whatever Windows and WSGM run from is resolved to disk numbers and excluded before classification, and the Format flow (§17) reuses the same exclusion.
+
+---
+
+## 16. The Steam CEF bridge: driving the client through its own front end
+
+Everything in §17–§20 rides on one discovery: **Steam's UI is Chromium, and Chromium has a devtools protocol.** When `<SteamDir>\.cef-enable-remote-debugging` exists (an empty marker file; WSGM writes it before cold-starting Steam), the client opens a CDP endpoint on `127.0.0.1:8080`. `Runtime.evaluate` against the right target lets WSGM call **Steam's own client API** — `SteamClient.InstallFolder.*`, `SteamClient.Apps.*`, `collectionStore`, `appStore` — so every mutation below is something Steam does to itself, on its own thread, with its own locking. That is the version-proof alternative to the two things that do *not* work (§17).
+
+Mechanics that took real debugging (`Core/SteamCef.cs`):
+
+- **Two very different targets.** `SharedJSContext` is Steam's headless brain — the stores live there, but it has an **empty DOM**. The visible Big Picture window is where the DOM (and anything the user can see) lives. Injecting UI into `SharedJSContext` silently does nothing; asking the visible window for `collectionStore` throws. Every call in WSGM is explicit about which side it needs. The visible window is matched by *shape*, not title — a `page`-type target whose URL carries the window `createflags` but neither `openerid` (submenus) nor `browserviewpopup` (QuickAccess/toasts) — because the title is localized ("Big-Picture-Modus" on a German system).
+- **The port is a trust boundary.** Before connecting, WSGM verifies the listener on port 8080 actually belongs to a `steam`/`steamwebhelper` process — reading the TCP table via `GetExtendedTcpTable` (`Interop/NativeTcp.cs`), preferring a loopback listener over a wildcard one so a local squatter can't sit in front of Steam's own socket. The first implementation parsed `netstat` output and matched the literal `LISTENING` — which **never matches on a localized Windows** (German prints `ABHÖREN`) and silently killed the whole integration. The binary table has no locale. The debugger URL Steam returns is validated too: `ws:`/`wss:`, loopback host, same port.
+- **Values are JSON-encoded into the JS, always.** A raw Windows path interpolated into an expression loses its backslashes and Steam rejects it as `NotWritableFolder`; a game title containing a quote would end the string literal early. `SteamCef.JsString` wraps `JsonEncodedText` and every call site uses it (device-verified the hard way).
+- **Three failure states, kept distinct**: the port is unreachable (Steam closed / flag missing), the evaluation threw inside Steam, or the call succeeded with a result. Collapsing the first two produces "Steam isn't reachable" messages for what is actually a script bug — the result type (`CefEvalResult`) carries reachability separately from the value.
+- **Concurrent CDP clients are fine** (device-verified): CSSLoader-Desktop can stay attached while WSGM works. Everything WSGM leaves inside Steam's pages is namespaced under `window.__wsgm`, and nothing is ever appended to `document.head` (CSSLoader's territory) — coexistence by construction.
+
+---
+
+## 17. Steam libraries: add, format, and the identity rule
+
+### Adding a library to the *running* client
+
+The obvious in-process route — resolving `CApplicationManager::AddLibraryFolder` inside `steamclient64.dll` and calling it from an injected thread — **destroys the library list** (device-verified: it cleared and rebuilt Steam's library array without Steam's lock, dropped two registered drives, and persisted the loss). That approach is abandoned, permanently.
+
+What ships instead (`Core/SteamCdp.cs`): `SteamClient.InstallFolder.AddInstallFolder(path)` over the CEF bridge. Steam adopts, persists, mounts and scans the folder itself — no restart, no offsets, no risk of tearing its internal state. `DriveAlreadyHasLibrary` comes back as "already present", not an error, because Steam enforces one library per drive. When Steam is *closed*, `Shell/SteamLibraryVdf.cs` splices a registration block into `config\libraryfolders.vdf` instead — **byte-exactly**: UTF-8 without BOM, LF-only line endings even on Windows, one tab per nesting level, two tabs between key and value, field order matching what Steam writes. Existing bytes are never reserialized, only inspected line-wise and spliced; Steam rewrites this file on exit, so the closed-Steam path re-checks `Steam.IsRunning` right before the atomic replace.
+
+### The identity rule: contentid, never path, never letter
+
+Two facts force the entire design:
+
+1. **The card reader keeps one drive letter, always.** Emulator front-ends store absolute ROM and config paths on the card; a format that hands the card a new letter breaks every one of them. WSGM's format flow captures the current letter and tells diskpart `assign letter=<X>` explicitly — and *fails loudly* if Windows could not give the letter back, rather than quietly leaving the card somewhere else.
+2. **Steam permits several registered libraries at one path**, as long as each carries a distinct `contentid` (the random unsigned 64-bit identity in the card's `libraryfolder.vdf` marker and its config entry). Combined with rule 1, duplicate paths are not an edge case — they are the *normal* state once two cards have passed through one reader.
+
+Therefore every lookup, removal, relabel and dedup is keyed by `contentid`. Where Steam's own live API only accepts a path or folder index (`RemoveInstallFolder`, `SetFolderLabel`), the contentid selects its registered path first, and if more than one registration shares that path the operation **refuses** instead of guessing — the ambiguous case waits for a closed-Steam edit that can select precisely.
+
+### Formatting a card or drive (`Shell/SdFormatManager.cs`)
+
+The flow is erase → format → TRIM → register, but most of the code is about what happens *around* diskpart:
+
+- **Target verification is paranoid**: system disks are excluded up front (§15's shared exclusion), the disk is re-opened and its size and bus type compared against what was listed (a swapped card between listing and confirming must not be erased), and hotplug classification must still say removable.
+- **The diskpart script is written with a random file name, ACL-tightened, and executed by an elevated diskpart** — a fixed name in a user-writable directory would be a classic TOCTOU target.
+- **Pre-format cleanup removes the card's existing Steam registration first** — by contentid, live via the bridge or from the vdf when Steam is closed — because erasing the manifests while Steam still holds the registration leaves ghost entries of every installed game. An identity gate above both paths verifies the registration actually points at the card being formatted: a card carrying a *cloned* marker must not de-register an internal library. If any later step fails, a compensation step re-registers the removed library — but only if the card's marker still exists, i.e. the erase never actually happened.
+- **A fresh format gets a fresh contentid** (random in [1, 2^63)), written to the new marker and the config entry alike, and the old card's tracking record is retired.
+- **TRIM afterwards**: a freshly formatted card is almost entirely free space, and telling the flash controller so measurably restores SD write speed. Best-effort — a reader that does not pass TRIM just logs.
+
+---
+
+## 18. Library tabs: injecting into Steam's own tab strip
+
+The goal: user-defined tabs — filter-driven, plus one per memory card — rendered **inside Steam's library UI**, indistinguishable from Steam's own.
+
+**The wrong model, fully removed** (device-verified): Steam *collections*. Collections render under the "Collections" tab, never as top-strip tabs — a collection-backed implementation shipped briefly and looked nothing like the goal. The one-time cleanup that deletes those legacy collections is all that remains of it.
+
+The shipped mechanism (`Core/SteamLibraryTabs.cs`) replicates what TabMaster does on SteamOS, without Decky:
+
+1. **Capture webpack.** A resident script pushes a fake chunk into `window.webpackChunksteamui` to obtain `__webpack_require__`, then walks the loaded module cache looking for React (the module exposing `createElement` + `useMemo` + `version`).
+2. **Hijack the dispatcher slot.** `React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE.H` holds React's current internal dispatcher; the script wraps it so every `useMemo` **result** flows through a patch function.
+3. **Patch the tab array.** The library's tab list is recognized inside those memo results by its shape (a tab with `id === 'AllGames'`); WSGM's tabs are appended to it. Each injected tab is a **fake in-memory collection** — a plain object exposing exactly the fields Steam's grid component reads — so Steam renders the tab's contents through its *own* grid, with its own sorting and details. No real collection is created; nothing is persisted inside Steam.
+4. **Membership is computed by WSGM**, not by Steam: each custom tab's filter tree (installed state, platform, regex on titles, release/played dates, size on disk, tags, collections, white/blacklists, card contents — nested under AND/OR groups) compiles to a JavaScript predicate that runs once per sync inside `SharedJSContext` over the app store, returning app-id sets. User-authored regexes pass a safety gate first — a static reject for nested quantifiers plus timeout probes across several alphabets — because a catastrophic pattern would otherwise freeze Steam's whole front end, persistently, on every sync.
+
+Resident-script hygiene, learned the hard way: everything lives under `window.__wsgm`; installs are **version-gated**, not merely sentinel-guarded — a running Steam session keeps whatever observer was injected into it, so after a WSGM upgrade the sentinel alone would leave the *old* code running until Steam restarts. A version mismatch disconnects the old instance and installs the new one.
+
+---
+
+## 19. Memory cards: identity, badge, and staying fresh
+
+### The card model
+
+A card *is* its contentid (§17). `Shell/LibraryTabManager.cs` scans mounted external volumes for `<X>:\SteamLibrary\libraryfolder.vdf`, reads the identity, and reconciles a tracked-card database in `config.json`: games (from the `appmanifest_*.acf` files) are remembered **while the card is ejected**, so its tab and game list survive unplugging — MicroSDeck's model, rebuilt for Windows. External SSDs and HDDs count too: Windows reports them as `DriveType.Fixed`, so the scan accepts Fixed *and* Removable and classifies by the storage stack's hotplug info instead (§15) — and it must open the physical disk with **query access only**, because `GENERIC_READ` on `\\.\PhysicalDriveN` requires elevation the desktop-launched process doesn't have, and every disk would silently vanish.
+
+### Two-way rename sync
+
+A card's name lives in three places: WSGM's tab, Steam's library label, and the Windows volume label. Renaming in the Card Manager pushes to all three (live `SetFolderLabel` over the bridge, or byte-preserving vdf label edits when Steam is closed; volume label truncated to the filesystem's cap). Renaming inside *Steam* flows back the other way. The sync is anchored on a stored `LastSteamLabel` — the label last seen *in agreement* with WSGM's name — because Steam only flushes `libraryfolders.vdf` on exit: right after a live rename the file still holds the old label, and a naive "follow Steam" rule would read that stale value and revert the user's rename. Names follow Steam only while WSGM's name equals `LastSteamLabel`; a WSGM-side rename holds until Steam's file catches up.
+
+### The in-page badge
+
+An "On: ⟨card⟩" pill inside Steam's own UI shows when the game being viewed lives on a tracked card. Everything about it is shaped by three findings:
+
+- **Current-game detection** (`Core/SteamPageBridge.cs`), in priority order: the **focused element's React fiber** — Big Picture keeps DOM focus on the selected control, and walking the fiber's parents finds the owning component's `props.appid` — which identifies carousel covers, game pages, and imageless non-Steam shortcuts alike (live-verified with a shortcut that had zero artwork). Fallback: the largest *wide* library-asset image (`assets/<appid>/…`) that straddles the horizontal viewport center **and** passes `checkVisibility` — a stale, faded-out hero from the previous game is still in the DOM and must not win (live-reproduced). The SPA route in `SharedJSContext` (`/library/app/<appid>`) is a third signal for the C# side; the *visible window's* own `location` is *stale* and never used.
+- **Re-render triggers**: a `MutationObserver` on `childList` + `src` (page navigations swap the hero image) *plus* a 2-second interval — because a cover-flow focus change may only shuffle CSS classes and fire **neither** watched mutation, leaving a stale badge on a game with no images.
+- **Boot timing**: `SharedJSContext` is ready long before the visible Big Picture window exists, so at boot the tab sync succeeds while the badge push finds no target. The sync result carries that separately (`BadgesPushed`), and the boot loop keeps retrying *just* the badge push until the window appears. Steam restarting mid-session (a client update) re-triggers the whole sequence via a dead→alive edge on the Steam process monitor.
+
+### Staying fresh without polling Steam
+
+Installing a game to a card should show its badge without the user opening anything. `Shell/CardAcfWatcher.cs` watches each mounted card's `steamapps` for `appmanifest_*.acf` **file-name events only** — an install creates its manifest immediately and an uninstall deletes it, while download progress merely rewrites contents, so a multi-gigabyte download does not re-sync every few seconds. One subtlety with teeth: a `FileSystemWatcher` holds a directory handle on the card, and `FSCTL_LOCK_VOLUME` fails while *any* other handle is open — WSGM would veto **its own** Safe Eject (§15) and its own format. Both flows stand the watcher down first; it resumes on its own reconcile cycle.
+
+---
+
+## 20. The artwork changer
+
+Grid, hero, logo and wide art come from SteamGridDB (the user supplies a free personal API key; none is bundled) and are applied through Steam's own client API over the bridge: `SteamClient.Apps.ClearCustomArtworkForApp` then `SetCustomArtworkForApp(appid, base64, ext, type)` — so Steam persists and renders the change live, no restart. The clear's promise resolves *before* the clear finishes (observed in decky-steamgriddb, confirmed here), so a settle delay sits between clear and set — issuing them back-to-back races Steam against itself. Icons are the exception: Steam has no client API for them, and the modern per-app cache is versioned, so icon changes are refused rather than done wrong.
+
+**Non-Steam shortcuts are the interesting case.** A shortcut's generated app id (≥ 2³¹ — the high bit is the marker) means nothing to SteamGridDB, so a lookup by id can only 404. The flow therefore resolves the *SGDB game* up front: entering the changer with a shortcut auto-searches SGDB by the shortcut's name and asks the user to pick the match — once. The association is persisted (`SgdbLinks` in `config.json`), so the question is never re-asked; re-picking overwrites it. Shortcuts appear in the target list at all because the games list reads `collectionStore.allAppsCollection` and flags `BIsShortcut()` apps — the `type-games` collection Steam exposes excludes them (live-verified).
+
+The current custom art is previewed under each slot: Steam persists applied art as predictably named files under `userdata\<account>\config\grid\` (`<id>p` grid, `<id>_hero`, `<id>_logo`, bare `<id>` wide), so the preview is plain local file reading — no network, no bridge.
+
+---
+
+## 21. Overlay sub-views and the peer keyboard window
+
+The 1.2 features live as **in-place sub-views** of the quick-access Tools tab (the tab builder, the card manager, the artwork changer), not popups — a Popup/Flyout would be unreachable by `GamepadNavigation`, which is scoped to the window. All of them are *self-drawing*: each navigation level rebuilds the content control, every interactive element is a `Button`, so D-pad/A/B navigation works with zero extra focus plumbing. The shared machinery — a stack of render thunks (`Navigate`/`Back`), row builders, text entry, one-shot notices — lives in a common base (`Overlay/OverlaySubView.cs`); while a sub-view is open, LB/RB tab switching is suppressed and B pops one level instead of closing the overlay.
+
+Text entry gets its own **peer window** (`Overlay/KeyboardWindow.axaml.cs`): the sidebar is too narrow for a usable keyboard, so a separate window opens beside it and gamepad focus *crosses between the two windows at their edges* — D-pad off the sidebar's left edge lands on the keyboard, off the keyboard's right edge lands back. Three integration rules keep it honest:
+
+- The keyboard's bounds are part of the overlay's **tap-outside hit-testing** (§5) — otherwise the first touch on a key reads as "outside" and dismisses everything under the user's finger.
+- Only **one** gamepad navigation is active at a time; the sidebar's stands down while the keyboard owns focus.
+- Positioning happens **after layout settles**: the window applies its UI-scale transform on open, but `Bounds` only reflects it on the *next* layout pass — placing it immediately used the unscaled size and put the window in the wrong place at any scale other than 100 %. It repositions again on `SizeChanged`, right-aligned against the sidebar so the focus-crossing edge stays adjacent even when space runs out.
 
 ---
 
