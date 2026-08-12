@@ -25,24 +25,57 @@
 | `--install`   | Create or reconfigure the WSGM Logon Service and start it (elevated) |
 | `--uninstall` | Stop and delete the service (elevated)                               |
 
-## Launch-option helpers
+`WSGM.Launch.exe` — the per-game launch wrapper. You normally never type this: the quick access
+panel's **Tools** tab writes it into the game's Steam settings for you. It is documented because it
+is what ends up there, and because it is a usable diagnostic tool.
 
-Both commands can be copied ready-made from the quick access panel's **Tools** tab.
+| Flag                       | Effect                                                                     |
+| -------------------------- | -------------------------------------------------------------------------- |
+| `--deelevate`              | Run the game at medium integrity, for titles that refuse to start elevated |
+| `--input-lease`            | Block Steam Input for the game's lifetime, for titles that read the pad themselves |
+| `--`                       | Everything after this is the game's own command — required                 |
+| `--status`                 | Report the Steam Input gate's lease and handle counts                      |
+| `--rescan`                 | Ask Steam to rediscover controllers                                        |
+| `--target-name <exe>`      | Process the Steam Input gate is injected into (default `steam.exe`)        |
+| `--payload <dll>`          | Override the path to `steam_input_gate.dll`                                |
 
-Block Steam Input for one game that reads the controller itself (the `--` is required):
+At least one of `--deelevate` / `--input-lease` is required, and the two combine. The wrapper shows
+a small console window while the game runs — that is deliberate and cannot be removed: a windowless
+build is treated by Steam as a game, gets Steam Input hooked into it, and dies before it starts
+anything.
+
+> **Upgrading from an earlier version:** `WSGM.Launch.exe` replaces `WSGM.Deelevate.exe` and
+> `steam-input-lease.exe`, and the installer removes both. Any game you had set up with one of the
+> old commands needs the fix applied again — its launch option now points at an executable that no
+> longer exists, so Steam would start nothing. Re-apply it from the Tools tab (below); it takes one
+> press per game.
+
+## Per-game launch fixes
+
+Open the quick access panel while you are on a game's page in Steam, go to **Tools**, and pick the
+fix. WSGM writes it into the running Steam client — no pasting, no restart — and **Remove launch
+fixes** puts the original settings back. If the panel cannot tell which game you are looking at, it
+asks.
+
+If you have turned the Steam integration off (Settings → Steam), the same buttons copy the command
+to the clipboard instead and you apply it yourself. For a normal Steam title that means pasting into
+the game's **Launch Options**:
 
 ```
-"%LOCALAPPDATA%\WSGM\bin\steam-input-lease.exe" -- %command%
+"%LOCALAPPDATA%\WSGM\bin\WSGM.Launch.exe" --deelevate --input-lease -- %command%
 ```
 
-De-elevate one game that refuses to run elevated (no `--` here):
+For a **non-Steam shortcut** that does not work — Steam ignores an exe-replacement launch option
+there and runs the original target anyway. Put the wrapper in the shortcut's **Target** and the real
+program in **Launch Arguments**:
 
 ```
-"%LOCALAPPDATA%\WSGM\bin\WSGM.Deelevate.exe" %command%
+Target:           "%LOCALAPPDATA%\WSGM\bin\WSGM.Launch.exe"
+Launch Arguments: --deelevate -- "C:\Games\YourGame\game.exe"
 ```
 
 ## Logs
 
 WSGM logs to `%LOCALAPPDATA%\WSGM\wsgm.log` (Settings → System → "Open log location");
-the service logs to `%ProgramData%\WSGM\wsgm-service.log`; the de-elevation helper to
-`%LOCALAPPDATA%\WSGM\deelevate.log`.
+the service logs to `%ProgramData%\WSGM\wsgm-service.log`; the launch wrapper to
+`%LOCALAPPDATA%\WSGM\launch.log`.

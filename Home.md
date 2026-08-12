@@ -12,11 +12,12 @@ see the desktop when you ask for it.
   treated as hostile input), Wi-Fi/Bluetooth control from an unpackaged shell, audio
   endpoints and Safe Eject, the Steam CEF bridge and everything built on it — live
   library add, drive formatting with the contentid identity rule, library tabs injected
-  into Steam's own tab strip, the card badge, the SteamGridDB artwork changer — plus
-  touch observation, elevation and de-elevation, exact-restore of machine settings,
+  into Steam's own tab strip, the card badge, the SteamGridDB artwork changer, and
+  per-game launch fixes written straight into the running client — plus touch
+  observation, elevation and de-elevation, exact-restore of machine settings,
   updates, memory, and recovery. The hard-won mechanisms are marked device-verified
   and documented so others can build on them.
-- **[Command-Line Reference](Command-Line-Reference)** — every `WSGM.exe` and service flag,
-  the launch-option helper commands, and where the logs live.
+- **[Command-Line Reference](Command-Line-Reference)** — every `WSGM.exe`, service and
+  launch-wrapper flag, how the per-game launch fixes are applied, and where the logs live.
 - [Releases](https://github.com/NightHammer1000/WSGM/releases) — installer downloads.
 - [README](https://github.com/NightHammer1000/WSGM#readme) — install and usage.

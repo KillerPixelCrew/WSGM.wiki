@@ -140,9 +140,13 @@ The rules that make it safe (encoded in `Core/SteamInputBlocker.cs`):
 - **Crash-proof by construction.** The lease is an open named-pipe connection; if WSGM dies, Windows closes the pipe and the gate releases itself. No recovery path has to remember to clean it up.
 - **Release requests controller rediscovery** from Steam, so the pad hands straight back.
 
-### The Input Block command
+### The per-game Input Block
 
-The same machinery has a user-facing sibling: quick access copies a per-game Steam launch option — `"…\steam-input-lease.exe" -- %command%` (the `--` is mandatory) — that blocks Steam Input for just that game, for titles that double-input or fight Steam Input's remapping.
+The same machinery has a user-facing sibling. `WSGM.Launch.exe --input-lease -- %command%` wraps a single game and holds a lease for exactly as long as that game's process tree lives, for titles that double-input or fight Steam Input's remapping. Steam takes the pad back the moment the game exits.
+
+Without de-elevation in play, the wrapper hands the launch to the native library, which starts the game suspended, assigns it to a Windows job object and resumes it — so a launcher that spawns the real game and exits still keeps the lease open for the thing you actually care about.
+
+You do not paste this yourself — WSGM writes it into Steam for you (§21).
 
 ---
 
@@ -263,18 +267,30 @@ Elevated processes spawn elevated children — so an elevated WSGM starting Expl
 - What works: a **one-shot scheduled task** (`Core/UnelevatedLauncher.cs`) with `InteractiveToken` logon and *no* `RunLevel` — the task runs as the logged-in user at medium integrity. Gotchas: the task XML **must be UTF-16** (schtasks rejects UTF-8 XML), and never ship `/NoUACCheck` (EDR products flag it).
 - Windows 11's Explorer usually **de-elevates itself** when launched elevated; WSGM verifies ~5 s after starting it and repairs via the scheduled task only if an elevated Explorer is actually present.
 
-### The De-elevation command
+### The per-game de-elevation
 
-Some games refuse to *start* elevated at all — and they inherit elevation from Steam, which inherited it from WSGM. Quick access copies the fix as a per-game Steam launch option: `"…\WSGM.Deelevate.exe" %command%`. The elevated wrapper hands the real command to a medium-integrity child through the same scheduled-task mechanism, stays alive for the game's lifetime (so Steam's "running" state and close-from-Steam still work), and preserves the game's arguments, environment, and working directory.
+Some games refuse to *start* elevated at all — and they inherit elevation from Steam, which inherited it from WSGM. The fix is `WSGM.Launch.exe --deelevate -- %command%`. The elevated wrapper hands the real command to a medium-integrity child through the same scheduled-task mechanism, stays alive for the game's lifetime (so Steam's "running" state and close-from-Steam still work), and preserves the game's arguments, environment, and working directory.
 
 Four things all had to be right for this to actually work once Steam is elevated — each was a separate device-learned failure, and only all four together make it go:
 
-- **It must be a console app, not a windowless GUI.** A `WinExe` (no console window) launch wrapper is treated by Steam as a *game* and gets Steam Input hooked into it, which kills it before it can even log. The wrapper — like the Steam Input Lease helper — is a **console subsystem** exe on purpose; the CLI window it flashes is the price of not being mistaken for a game.
+- **It must be a console app, not a windowless GUI.** A `WinExe` (no console window) launch wrapper is treated by Steam as a *game* and gets Steam Input hooked into it, which kills it before it can even log. The wrapper is a **console subsystem** exe on purpose; the CLI window it shows is the price of not being mistaken for a game.
 - **The IPC pipe must be granted to the user SID, not `CurrentUserOnly`.** The elevated parent talks to its medium child over a named pipe. .NET's `PipeOptions.CurrentUserOnly` grants the pipe to the token's *owner* — and for an **elevated** admin that owner is `BUILTIN\Administrators`, a deny-only SID in the child's filtered medium token, so the child's connect fails "Access is denied." The pipe is created with an explicit ACL granting `WindowsIdentity.User` instead, which is enabled in both tokens.
 - **The child launches the game with `__COMPAT_LAYER=RunAsInvoker`.** Many of these targets carry a `RUNASADMIN` compatibility flag or an admin-requesting manifest, and a *medium* `CreateProcess` — which is what a de-elevated child must use — fails such a target with `ERROR_ELEVATION_REQUIRED` (740), because `CreateProcess`, unlike `ShellExecute`, cannot elevate. `RunAsInvoker` tells Windows' compatibility engine to drop the elevation requirement and run the target at the caller's (medium) integrity — which is exactly the de-elevation intent.
-- **Non-Steam (custom) shortcuts need a different field.** For a normal Steam title the launch option above works. For a **custom / non-Steam shortcut**, Steam quietly ignores an exe-replacement launch option and runs the original target anyway (it even mangles the command line, so the wrapper never starts). There, put `WSGM.Deelevate.exe` in the shortcut's **Target** and the real program's path in **Launch arguments**.
+- **Non-Steam (custom) shortcuts need a different field.** For a normal Steam title the launch option above works. For a **custom / non-Steam shortcut**, Steam quietly ignores an exe-replacement launch option and runs the original target anyway (it even mangles the command line, so the wrapper never starts). There, the wrapper goes in the shortcut's **Target** and the real program's path in **Launch Arguments**. WSGM applies that layout for you.
 
 Because all of this only matters when Steam is genuinely elevated, the path lay dormant for a long time — a non-elevated Steam launches the game directly and never touches the pipe or the compat layer at all.
+
+### One wrapper, both jobs
+
+De-elevation and the Input Block are the same executable, `WSGM.Launch.exe`, selected by flag — and they compose, because plenty of awkward titles need both:
+
+```
+"…\WSGM.Launch.exe" --deelevate --input-lease -- %command%
+```
+
+**The lease is the outer layer, and that ordering is not arbitrary.** The Steam Input gate is injected into the running `steam.exe`, which under game mode is elevated — and a medium-integrity process cannot write into an elevated one. So the lease is taken by the elevated wrapper *before* it hands anything down to medium integrity, and released after the medium child reports that the game has exited. Reversing the two would put the injection on the wrong side of the integrity boundary and it would simply fail.
+
+If the lease cannot be acquired, the wrapper **still launches the game** and says so in its log. A controller Steam refuses to let go of is an annoyance; a game that will not start is a broken machine.
 
 ---
 
@@ -387,7 +403,7 @@ Idle cost is controlled by a **2-second signature poll**: a cheap fingerprint (l
 
 ## 16. The Steam CEF bridge: driving the client through its own front end
 
-Everything in §17–§20 rides on one discovery: **Steam's UI is Chromium, and Chromium has a devtools protocol.** When `<SteamDir>\.cef-enable-remote-debugging` exists (an empty marker file; WSGM writes it before cold-starting Steam), the client opens a CDP endpoint on `127.0.0.1:8080`. `Runtime.evaluate` against the right target lets WSGM call **Steam's own client API** — `SteamClient.InstallFolder.*`, `SteamClient.Apps.*`, `collectionStore`, `appStore` — so every mutation below is something Steam does to itself, on its own thread, with its own locking. That is the version-proof alternative to the two things that do *not* work (§17).
+Everything in §17–§21 rides on one discovery: **Steam's UI is Chromium, and Chromium has a devtools protocol.** When `<SteamDir>\.cef-enable-remote-debugging` exists (an empty marker file; WSGM writes it before cold-starting Steam), the client opens a CDP endpoint on `127.0.0.1:8080`. `Runtime.evaluate` against the right target lets WSGM call **Steam's own client API** — `SteamClient.InstallFolder.*`, `SteamClient.Apps.*`, `collectionStore`, `appStore` — so every mutation below is something Steam does to itself, on its own thread, with its own locking. That is the version-proof alternative to the two things that do *not* work (§17).
 
 Mechanics that took real debugging (`Core/SteamCef.cs`):
 
@@ -479,9 +495,31 @@ The current custom art is previewed under each slot: Steam persists applied art 
 
 ---
 
-## 21. Overlay sub-views and the peer keyboard window
+## 21. Applying per-game launch fixes
 
-The 1.2 features live as **in-place sub-views** of the quick-access Tools tab (the tab builder, the card manager, the artwork changer), not popups — a Popup/Flyout would be unreachable by `GamepadNavigation`, which is scoped to the window. All of them are *self-drawing*: each navigation level rebuilds the content control, every interactive element is a `Button`, so D-pad/A/B navigation works with zero extra focus plumbing. The shared machinery — a stack of render thunks (`Navigate`/`Back`), row builders, text entry, one-shot notices — lives in a common base (`Overlay/OverlaySubView.cs`); while a sub-view is open, LB/RB tab switching is suppressed and B pops one level instead of closing the overlay.
+The de-elevation and Input Block wrappers (§4, §8) used to be something you copied to the clipboard and pasted into Steam by hand. WSGM now writes them into the **running** client over the bridge, from the Tools tab, and can take them back out again.
+
+Steam needs two different APIs for this, because it treats the two kinds of library entry differently:
+
+- A real Steam title takes `SteamClient.Apps.SetAppLaunchOptions(appid, value)`, where `%command%` expands to the game's own command line.
+- A **non-Steam shortcut** cannot use that at all — the exe-replacement launch option is ignored and the original target runs anyway (§8). There the wrapper is written into the shortcut's Target with `SetShortcutExe`, and the real program moves into its Launch Arguments with `SetShortcutLaunchOptions`.
+
+Four things worth knowing, all confirmed against a live client:
+
+- **Steam stores these values verbatim.** It does not add quotes, strip quotes, or touch backslashes. Its own shortcuts hold the Target *quoted* with single backslashes (`"C:\Games\…\game.exe"`), so WSGM supplies those quotes itself. The obvious-looking shortcut of JSON-encoding the path is wrong on Windows — it doubles every backslash.
+- **The change is live and durable immediately.** `shortcuts.vdf` and `localconfig.vdf` are rewritten within a second, by Steam, on its own thread. No restart, and WSGM never writes those files itself — hand-editing them is exactly the thing that *would* need a restart.
+- **Reading back is a subscription, not a getter.** `RegisterForAppDetails` calls back with the current details and again on every change, so each read wraps it in a promise with a timeout and unregisters on both paths. (`GetLaunchOptionsForApp`, despite the name, returns the launch *menu* list.)
+- **The start directory is never touched.** The game's own folder has to stay the working directory.
+
+Because configuring a shortcut *overwrites its Target*, the original values are snapshotted into `config.json` before the write — that snapshot is the only remaining record of what the shortcut really points at, and it is what "Remove launch fixes" restores. Switching a game from one fix to another keeps the first snapshot rather than recording WSGM's own values over it.
+
+The panel targets whatever game you are looking at, using the same current-app detection as the badge and the artwork changer (§19). If it cannot tell — you opened the panel from the library root — it asks, with a picker built on the same sub-view machinery as everything else in §22. With the Steam integration switched off, every one of these buttons falls back to copying the command, so the feature degrades instead of disappearing.
+
+---
+
+## 22. Overlay sub-views and the peer keyboard window
+
+The 1.2 features live as **in-place sub-views** of the quick-access Tools tab (the tab builder, the card manager, the artwork changer, the launch-fix game picker), not popups — a Popup/Flyout would be unreachable by `GamepadNavigation`, which is scoped to the window. All of them are *self-drawing*: each navigation level rebuilds the content control, every interactive element is a `Button`, so D-pad/A/B navigation works with zero extra focus plumbing. The shared machinery — a stack of render thunks (`Navigate`/`Back`), row builders, text entry, one-shot notices — lives in a common base (`Overlay/OverlaySubView.cs`); while a sub-view is open, LB/RB tab switching is suppressed and B pops one level instead of closing the overlay.
 
 Text entry gets its own **peer window** (`Overlay/KeyboardWindow.axaml.cs`): the sidebar is too narrow for a usable keyboard, so a separate window opens beside it and gamepad focus *crosses between the two windows at their edges* — D-pad off the sidebar's left edge lands on the keyboard, off the keyboard's right edge lands back. Three integration rules keep it honest:
 
