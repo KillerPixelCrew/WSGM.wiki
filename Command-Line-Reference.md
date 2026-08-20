@@ -2,21 +2,23 @@
 
 `WSGM.exe`:
 
-| Flag                                                | Effect                                                                                                      |
-| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| _(none)_                                            | Settings window (portable copies show the welcome dialog first)                                             |
-| `--boot`                                            | Game-mode boot takeover — what the logon service starts at sign-in                                          |
-| `--shell`                                           | Force game mode without the boot takeover                                                                   |
-| `--settings`                                        | Force the settings window                                                                                   |
-| `--overlay-test`                                    | Show the panel and taskbar without starting anything else (development/testing)                             |
-| `--restore-shell`                                   | Recovery: turn off game mode at sign-in, start Explorer, exit (needs no working GUI)                        |
-| `--install`                                         | Headless: install/update app files only                                                                     |
-| `--setup`                                           | Headless: install app files, migrate off any legacy shell registration, write the boot file                 |
-| `--uninstall-app`                                   | Headless: restore machine settings, remove shortcut/registration/files                                      |
-| `--uninstall-restore`                               | Restore machine settings (display scale, UAC, lock-on-wake) from their snapshots (used by the uninstaller)  |
-| `--unregister-shell`                                | Quiet restore of a legacy shell registration — no Explorer start, no UI (used by the uninstaller)           |
-| `--set-uac-silent` / `--restore-uac`                | Elevated one-shot: silence/restore the UAC prompt for admins (WSGM relaunches itself elevated to run these) |
-| `--disable-lock-on-wake` / `--restore-lock-on-wake` | Elevated one-shot: disable/restore the sign-in requirement on wake                                          |
+| Flag                                                     | Effect                                                                                                                                                                             |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| _(none)_                                                 | Settings window (first run shows Quick Setup first)                                                                                                                                |
+| `--boot`                                                 | Game-mode boot takeover — what the logon service starts at sign-in                                                                                                                 |
+| `--shell`                                                | Force game mode without the boot takeover                                                                                                                                          |
+| `--settings`                                             | Force the settings window                                                                                                                                                          |
+| `--overlay-test`                                         | Show the panel and taskbar without starting anything else (development/testing)                                                                                                    |
+| `--restore-shell`                                        | Recovery: turn off game mode at sign-in, start Explorer, exit (needs no working GUI)                                                                                               |
+| `--install`                                              | Headless: install/update app files only                                                                                                                                            |
+| `--setup`                                                | Headless: install app files, migrate off any legacy shell registration, write the boot file                                                                                        |
+| `--uninstall-app`                                        | Headless: restore machine settings, remove shortcut/registration/files                                                                                                             |
+| `--uninstall-restore`                                    | Restore machine settings (display scale, UAC, lock-on-wake) from their snapshots (used by the uninstaller)                                                                         |
+| `--unregister-shell`                                     | Quiet restore of a legacy shell registration — no Explorer start, no UI (used by the uninstaller)                                                                                  |
+| `--set-uac-silent` / `--restore-uac`                     | Elevated one-shot: silence/restore the UAC prompt for admins (WSGM relaunches itself elevated to run these)                                                                        |
+| `--disable-lock-on-wake` / `--restore-lock-on-wake`      | Elevated one-shot: disable/restore the sign-in requirement on wake                                                                                                                 |
+| `--apply-steam-input-shim` / `--remove-steam-input-shim` | Elevated one-shot: place or remove the Steam Input file in Steam's directory (Steam usually lives under Program Files, so an unelevated Settings save re-runs itself through this) |
+| `--radio-probe` / `--pair-probe`                         | Diagnostics for Wi-Fi/Bluetooth control and pairing from a shell-less session                                                                                                      |
 
 `WSGM.LogonService.exe` (installed to `Program Files\WSGM`, normally driven by the setup):
 
@@ -29,17 +31,21 @@
 panel's **Tools** tab writes it into the game's Steam settings for you. It is documented because it
 is what ends up there, and because it is a usable diagnostic tool.
 
-| Flag                       | Effect                                                                     |
-| -------------------------- | -------------------------------------------------------------------------- |
-| `--deelevate`              | Run the game at medium integrity, for titles that refuse to start elevated |
-| `--input-lease`            | Block Steam Input for the game's lifetime, for titles that read the pad themselves |
-| `--`                       | Everything after this is the game's own command — required                 |
-| `--status`                 | Report the Steam Input gate's lease and handle counts                      |
-| `--rescan`                 | Ask Steam to rediscover controllers                                        |
-| `--target-name <exe>`      | Process the Steam Input gate is injected into (default `steam.exe`)        |
-| `--payload <dll>`          | Override the path to `steam_input_gate.dll`                                |
+| Flag                   | Effect                                                                                         |
+| ---------------------- | ---------------------------------------------------------------------------------------------- |
+| `--deelevate`          | Run the game at medium integrity, for titles that refuse to start elevated                     |
+| `--input-lease`        | Block Steam Input for the game's lifetime, via the file Steam already loaded — never injects   |
+| `--input-lease-inject` | Same block, delivered by injection instead. The only route in the shipped product that injects |
+| `--`                   | Everything after this is the game's own command — required                                     |
+| `--status`             | Report the Steam Input gate's lease and handle counts                                          |
+| `--rescan`             | Ask Steam to rediscover controllers                                                            |
+| `--target-name <exe>`  | Process the Steam Input gate is injected into (default `steam.exe`)                            |
+| `--payload <dll>`      | Override the path to `steam_input_gate.dll`                                                    |
 
-At least one of `--deelevate` / `--input-lease` is required, and the two combine. The wrapper shows
+At least one of `--deelevate` / `--input-lease` / `--input-lease-inject` is required, and de-elevation
+combines with either lease mode. **The two lease modes are mutually exclusive** and differ only in how
+the block is delivered; the Tools tab picks between them from your Steam Input management setting at
+the moment you apply the fix, so the value a game carries always names the route it will take. The wrapper shows
 a small console window while the game runs — that is deliberate and cannot be removed: a windowless
 build is treated by Steam as a game, gets Steam Input hooked into it, and dies before it starts
 anything.
@@ -49,6 +55,11 @@ anything.
 > old commands needs the fix applied again — its launch option now points at an executable that no
 > longer exists, so Steam would start nothing. Re-apply it from the Tools tab (below); it takes one
 > press per game.
+>
+> Every launch option written before the lease split says `--input-lease`, which now means
+> shim-only. With Steam Input management **on** — the default — those games keep working unchanged.
+> If you turn it **off**, re-apply the fix for any game that needs the block, or it will silently
+> stop blocking.
 
 ## Per-game launch fixes
 
