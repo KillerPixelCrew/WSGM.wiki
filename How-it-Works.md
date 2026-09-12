@@ -1,671 +1,617 @@
 # How it Works
 
-WSGM (**W**indows **S**team **G**ame **M**ode) reconstructs the SteamOS Game Mode experience on Windows 11 — on gaming handhelds, gaming PCs, and DIY Steam Machines alike: sign in, land directly in Steam Big Picture, control everything with the pad and the touchscreen, and never see the desktop unless you ask for it.
+WSGM (Windows Steam Game Mode) reconstructs the SteamOS Game Mode experience on Windows 11: sign in, land in Steam Big Picture, control everything with the pad and the touchscreen, and only see the desktop when you ask for it. This page explains what WSGM 2.0 does and why it does it that way. Most decisions below were forced by a Windows or Steam behavior met on real hardware (an MSI Claw 8 AI+ A2VM is the reference handheld, a desktop PC behind an HDMI switch the reference Desktop-first machine). "Device-verified" means the obvious approach was tried, failed, and the shipped approach is what works, with the date it was proven.
 
-This page explains **everything** WSGM does and — more importantly — _why_ it does it that way. Nearly every design decision below was forced by a Windows or Steam behavior we ran into on real hardware (an MSI Claw is the primary test device). Where something is marked _device-verified_, it means the obvious approach was tried and failed, and the shipped approach is what actually works. We're laying this out so the next person building on these APIs doesn't have to rediscover it.
+Source paths point into the repository: `Core/...`, `Shell/...` and so on are under `src/WSGM`; `external/...` and `native/...` are the sibling libraries. The in-repo [docs](https://github.com/KillerPixelCrew/WSGM/tree/master/docs) carry the exact log lines, budgets and dates this page summarizes.
 
-Source references point into the repo (`src/WSGM/...`, `src/WSGM.LogonService/...`, `native/SteamInput/...`).
-
----
-
-## 1. Starting at sign-in: the logon service (not a shell replacement)
-
-**Explorer stays your registered Windows shell.** Earlier WSGM versions replaced the per-user shell (`HKCU\...\Winlogon\Shell`) and booted _instead of_ Explorer — and it worked, except for one thing that could not be fixed from that position: a session in which Explorer never initializes has **broken touch features** (most visibly the on-screen touch keyboard). Windows performs per-session setup through Explorer's first run that nothing else can replay.
-
-So WSGM 0.6 takes the opposite shape:
-
-- A machine-wide SYSTEM service, **`WSGMLogonService`** (`src/WSGM.LogonService/`, raw SCM API — no `ServiceBase`), listens for `WTS_SESSION_LOGON` session-change notifications.
-- On logon it reads a small per-user **boot manifest** (`%LOCALAPPDATA%\WSGM\boot.json`, projected from WSGM's config): game-mode boot enabled?, elevate?, which exe. The manifest is treated as untrusted user data — the service does nothing with it except launch the named exe **as that user**, which is why a user-writable manifest is not a privilege escalation.
-- It launches `WSGM.exe --boot` into the session via `CreateProcessAsUser` — with the user's **elevated linked token** when the manifest asks for it. The service runs as SYSTEM and therefore holds `SeTcbPrivilege`, which makes the linked-token route _legal_ (see §8 for why this exact route fails from user land). Result: elevated Steam and elevated startup apps **without a single UAC prompt at logon**.
-- A **startup catch-up** sweep covers autologons that beat the auto-start service: on service start, any active session that logged on less than 60 s ago and has no WSGM yet is treated as a fresh logon. Anything older is stale — covering an established desktop unasked would be hostile.
-- The service keeps the launched process handle and acts as a **watchdog**: if WSGM dies dirty in a session that has no Explorer, the service starts Explorer with the _unlinked_ user token (Explorer must stay unelevated, §8). One fallback per logon; it never relaunches WSGM.
-- Deliberately **no launch on `WTS_CONSOLE_CONNECT`**: a fast-user-switch reconnect keeps whatever was running. Game-mode boot is a per-_logon_ event.
-
-The service logs to `%ProgramData%\WSGM\wsgm-service.log` (SYSTEM must not write into user profiles), but WSGM's own log stays the primary diagnostic surface — the `--boot` start stamps `Run mode: Shell (service boot, elevated=…, session N)` there.
-
-### Timing traps at logon (all device-verified)
-
-- **The logon notification fires before Explorer even exists.** The first implementation gated the takeover on "is Explorer running?" at WSGM start — and the takeover simply never ran, leaving Explorer alive _behind_ Big Picture. The takeover now runs unconditionally on `--boot`; _waiting for Explorer to appear_ is part of it.
-- **The logon notification also fires while the Welcome screen is still up.** Proceeding immediately means the user hears Steam starting behind LogonUI. `WTS_SESSION_DESKTOP_READY`, the documented "desktop is ready" notification, is **never delivered** on our test hardware. The working barrier: poll `OpenInputDesktop` until the interactive input desktop is `winsta0\Default` (`Core/InputDesktop.cs`) — a normal-integrity process cannot even open Winlogon's protected desktops, so a failed open reads as "not yet".
-
-### Mode decision
-
-`Program.DecideMode`: explicit `--boot` / `--shell` / `--settings` / `--overlay-test` flags win; double-clicking the exe on a normal desktop always gets you the settings window, never a hijacked session. A `--shell` start that finds a live desktop (the update-restart case) resumes quietly in desktop mode with the quick-access panel armed. The old "registered as shell + no desktop → shell mode" auto rule survives only for the migration window; new installs never register as shell.
-
-### The crash-loop breaker
-
-If the game-mode boot keeps dying (broken GPU driver, corrupt config, whatever), the user must not be stuck in a boot loop. On the **3rd shell start within 2 minutes**, WSGM **disarms the game-mode boot** — `boot.json` is rewritten with the flag off (this write works even when the main config can't be saved), Explorer is started if absent, and the next sign-in is a plain desktop until the toggle in Settings re-arms it. A clean exit resets the counter, so update restarts don't accumulate toward it.
+Sections, in order: starting at sign-in, Game Mode boot, Desktop Mode, entering and leaving Game Mode, restoring Explorer, the Steam autostart takeover, elevation, machine settings, install and update, recovery. Then the Steam Input Lease, the quick access sheet and its input stack, RTSS performance, display, power, memory, the Steam CEF bridge and everything built on it, device integration and the Claw package, Device Lab, common plugins, the IR endpoint, and Windows Device Control.
 
 ---
 
-## 2. Boot: the cover and the takeover
+## Starting at sign-in: the logon service
 
-The `--boot` sequence (`Shell/ShellSession.cs`):
+Explorer stays your registered Windows shell. Earlier versions replaced the per-user `Winlogon\Shell` value, and a session in which Explorer never initializes has broken touch features, most visibly the touch keyboard. Letting Explorer run first and then ending it is the device-verified fix (2026-08). 2.0 deleted the registration path; `Core/ShellRegistration.cs` only restores a snapshotted value for recovery and uninstall.
 
-1. **Cover first.** The fullscreen boot splash goes up immediately, before anything else — its whole purpose is that the user never sees the desktop assembling itself underneath. (It re-covers itself on display changes, because the game-mode DPI switch happens _later_, under it.)
-2. **Wait for the interactive desktop** (§1's input-desktop barrier).
-3. **Wait for Explorer to finish its logon prep** (`Shell/ExplorerReadiness.cs`): Explorer's shell window (`GetShellWindow()`) _and_ its taskbar (`Shell_TrayWnd`) must exist, then a settle delay (default 5 s, configurable) covers Run-key/Startup-folder processing. A 60 s hard cap proceeds regardless, and if a Big Picture window appears _under_ the opaque cover (Steam set to autostart in Windows), the wait accelerates immediately — see the CEF occlusion lesson below.
-4. **End Explorer — the right way.** See the next section; this is its own war story.
-5. Apply game-mode posture (display scaling, §9), create the tray host (§6), start the user's startup apps — skipping any that Explorer's own autostart already launched during the settle window — and finally Steam Big Picture.
+A SYSTEM service, `WSGMLogonService` (`src/WSGM.LogonService/`, raw SCM API), listens for `WTS_SESSION_LOGON`. Console connect is ignored, so a fast-user-switch reconnect keeps whatever is running. A startup sweep catches autologons that beat the service: a session logged on less than 60 s ago counts as fresh.
 
-### Ending Explorer: three mechanisms, one survivor
+On logon the service reads `%LOCALAPPDATA%\WSGM\boot.json`, which WSGM projects from `config.json` on `--setup`, every Settings save and every shell start (`Core/BootManifestWriter.cs`). Two settings feed it: `StartAtSignIn` and `StartMode` (`Desktop` or `Game`). Starting with Windows and taking the screen over are separate choices, so a desktop PC can have the first without the second. They become `GameModeBoot` and `DesktopResident`; both are false when the sign-in start is off. The old `GameModeBootEnabled` switch is migrated on load by `Core/ConfigMigrations.cs`.
 
-Explorer is the registered shell again, which means **Winlogon's `AutoRestartShell` watches it and resurrects it when it dies**. Ending it without triggering that is the crux of the whole architecture:
+The manifest is untrusted. The service does one thing with it: launch `WSGM.exe --boot` (or `--shell --desktop-resident`) as that user through `CreateProcessAsUserW`, with the user's linked elevated token when asked. That is legal because SYSTEM holds `SeTcbPrivilege`, and it raises no UAC prompt. A user-writable manifest is not an escalation: it can only start WSGM as the user who wrote it.
 
-- **`Process.Kill`** — Explorer is back within a second. Winlogon treats the death as a shell crash. _(Device-verified failure.)_
-- **The Restart Manager** (`RmShutdown`, which the docs specifically bless for explorer.exe) — worse: its end-session messages **wedged a freshly logged-on Explorer** for ~30 s (returning error 351), and the eventually-dead shell was respawned anyway. _(Device-verified failure.)_
-- **Explorer's own "Exit Explorer" path** — the hidden Ctrl+Shift+right-click taskbar menu item posts message `0x5B4` (`WM_USER+436`) to `Shell_TrayWnd`. That is an _intentional_ shell shutdown in Winlogon's eyes: Explorer tears itself down and **stays down**. _(Device-verified: the shipped mechanism.)_
+Two timing traps, both device-verified:
 
-`ExplorerControl.ExitExplorerAndWait` wraps the message with the safety harness the undocumented path needs: the target `Shell_TrayWnd` is PID-verified to belong to a current-session Explorer (WSGM's own tray host uses the same class name); the initial Explorer PIDs are snapshotted, and any PID that appears _outside_ that snapshot is a Winlogon respawn — the takeover **cancels and fails open** rather than killing it (fighting `AutoRestartShell` just loops). If Explorer destroyed its taskbar but a snapshotted process lingers (a shell extension or folder window can hold it open — device-observed), only those _snapshotted_ PIDs are terminated. Success requires half a second of _stable_ Explorer absence.
+- The logon notification fires before Winlogon has started Explorer (2026-08-07). Gating the takeover on "is Explorer running" left Explorer alive behind Big Picture. `--boot` runs the takeover unconditionally; waiting for Explorer is part of it.
+- It also fires while LogonUI still owns the screen, and `WTS_SESSION_DESKTOP_READY` is never delivered on the Claw. `Core/InputDesktop.cs` polls `OpenInputDesktop` until the input desktop is `winsta0\Default`. Without that wait, Steam audio leaks behind the Welcome screen.
 
-**Fail-open is the rule everywhere:** if Explorer refuses to exit, the session stays in desktop mode with the overlay armed — a half-removed desktop next to a refused tray host is strictly worse than no game mode. The same applies to the runtime Desktop → Game Mode switch, which additionally runs the whole exit **off the UI thread** (a synchronous exit once froze the overlay for the exit's full duration) and is serialized so the boot takeover and an overlay button can never race two exits.
+The service keeps the launched pid as a watchdog. If WSGM exits dirty in an active session with no Explorer, it gives the session's shell anchor (below) five seconds to restore a proper Explorer, then starts Explorer itself with the unlinked token, once per logon. It never relaunches WSGM.
 
-### Boot splash lessons
+The crash-loop breaker counts shell starts: three inside two minutes disarm the sign-in start. `boot.json` gets both flags off, `StartAtSignIn` is cleared, the shell snapshot is restored and Explorer is started if none runs. `StartMode` is left alone, so re-enabling in Settings brings back the chosen mode. A clean exit resets the counter; otherwise two update restarts plus a sign-in would read as a loop. `--restore-shell` disarms the same way, by hand.
 
-The splash (`Shell/BootSplash.cs`) is a fullscreen, borderless, topmost cover with a spinner, a **Switch to desktop** escape hatch, and a 120-second hard timeout. It polls every 250 ms for the actual Big Picture window and then fades out via layered-window alpha (`SetLayeredWindowAttributes`). Two hard-won lessons:
+`Program.DecideMode` picks one mode from the command line: `--boot`, `--shell`, `--shell --desktop-resident`, `--settings` (or nothing) and `--overlay-test`. Double-clicking the exe always gets Settings. The service logs to `%ProgramData%\WSGM\wsgm-service.log`, because SYSTEM must not write into user profiles; WSGM's own `Run mode: Shell (service boot, elevated=…, session N)` line keeps `wsgm.log` the primary surface.
 
-1. **Big Picture's UI is Chromium (steamwebhelper), and CEF _suspends rendering_ while its window is fully occluded.** An early version kept the opaque splash over BP for a comfortable 1.5 s after detecting it — and the BP intro video initialized under the cover and stayed **black** (audio playing, no picture). The fix: begin the fade **immediately** on detection; the first fade tick drops the alpha below opaque, which lifts CEF's occlusion state. This is also why the takeover accelerates when BP appears under the cover.
-2. **Don't touch Steam during its intro.** Firing `steam://open/bigpicture` as a "focus handoff" after the splash closed reliably killed the intro video. Steam takes the foreground by itself; the splash just needs to get out of the way.
+## Game Mode boot
 
-### The splash is a customization engine
+`ShellSession.StartBootTakeover` (`Shell/ShellSession.cs`) runs in this order: show the splash (it re-covers on display change, because posture is applied later); wait for the input desktop; wait for Explorer readiness; exit Explorer with a 30 s budget; apply posture, create the tray host and start the startup apps, skipping any Explorer's autostart already launched; start Steam, strictly after Explorer is gone.
 
-Everything above is about the splash's _job_. What it _looks like_ is entirely yours: the whole cover is rendered from the `Splash` section of `config.json` (`Core/AppConfig.cs` → `Shell/BootSplashWindow.axaml.cs`), and WSGM puts no branding of its own on it.
+Explorer readiness (`Shell/ExplorerReadiness.cs`) means `GetShellWindow()` plus `Shell_TrayWnd`, then a settle (`ExplorerLogonSettleMs`, default 5 s) for Run-key and Startup-folder processing, with a 60 s hard cap. A Big Picture window appearing under the cover ends the wait at once.
 
-- **Text** — a title plus an optional caption, each with its own colour and font size; the whole text block can be switched off.
-- **Spinner** — twelve styles: the in-repo rotating ring, an in-repo sweep line travelling along the top or bottom screen edge, nine modes from LoadingIndicators.Avalonia, and `Off`, which also skips creating the animation timer.
-- **Background** — a fill colour, an optional full-screen image, an optional radial vignette.
-- **Logo** — an image bounded by a maximum edge length, aspect ratio preserved.
-- **Placement, independently per element** — text, spinner and logo are each positioned by a nine-grid anchor plus edge padding (the portable option, since it adapts to any panel), by absolute logical coordinates (device-specific), or — spinner and logo only — _with the text_, riding inside the text stack wherever that lands.
+### Ending Explorer
 
-Presets prefill the whole set (`Shell/SplashPresets.cs`), a full-screen preview renders the _unsaved_ editor state through the same window class the boot path uses, and a finished look exports to a single `.wsgmsplash` file another user can import. The editor lives on Settings' Appearance page (§5). A missing or unreadable image is skipped with a logged warning rather than failing the cover: the splash's one job is to be on screen at sign-in, and a broken decoration must never cost that.
+Explorer is the registered shell, so Winlogon's `AutoRestartShell` resurrects it when it dies. `ExplorerControl.ExitExplorerAndWait` (`Core/ExplorerControl.cs`) posts `0x5B4` (`WM_USER+436`, the Ctrl+Shift-taskbar "Exit Explorer" command) to a pid-verified `Shell_TrayWnd`. That intentional shutdown is the only exit Winlogon does not respawn. Disproven on device (2026-08-07): `Process.Kill`, respawned within a second, and Restart Manager `RmShutdown`, which wedged a fresh Explorer for about 30 s with error 351 and then respawned it anyway.
 
-### Splash themes are untrusted input
+Explorer pids are snapshotted first. A pid outside the snapshot is a Winlogon replacement and is never killed; fighting `AutoRestartShell` loops forever. The orderly exit is retried once against the fresh shell, under the same deadline. If the replacement persists, the exit fails open: desktop mode is kept and the user sees `Couldn't exit Windows Explorer safely`.
 
-A `.wsgmsplash` is a zip archive that arrives from strangers, so `Core/SplashTheme.cs` treats it as hostile from the first byte. Each defence exists because the obvious version of it is not enough:
+A shell extension can hold the process open after the taskbar is gone. Lingering snapshotted pids are terminated only after the taskbar was destroyed and only after `LingerGrace` (8 s); killing a remnant mid-shutdown is itself what Winlogon respawns, which on device was "game mode needs two tries" (2026-08-08). A clean run has the remnant leave about 830 ms after the taskbar. The grace is never shortened to fit the budget: a remnant that did not get its full window is left alone and the exit fails open. Success needs 500 ms of stable absence.
 
-- **Entry names are whitelisted** to exactly `splash.json`, `logo.<ext>` and `background.<ext>` — and the test is _"the name must equal its own file name"_, not _"the name must not contain a separator"_. A drive-relative name like `D:logo.png` contains no separator at all, yet it is rooted on Windows, and `Path.Combine` **discards** the directory in front of a rooted path — extraction would land wherever that drive's current directory points. The stricter formulation rejects separators, roots and volume-relative forms in one comparison; a full-path containment check sits behind it as belt and braces.
-- **Decompression is bounded by a counted copy**, per entry and in total — not by the sizes the archive declares. A zip's central directory can lie; screening the declared sizes only filters the honest archives.
-- **Image paths inside the JSON are never passed through.** Each one is replaced by the file this import actually extracted, or by `""` when the archive bundled no such entry. Settings thumbnails those paths the instant an import lands, so a theme carrying `\\attacker\share\x.png` would otherwise make the machine reach out to a remote host with no user action at all.
-- **Declared pixel dimensions are checked from the file header before anything decodes** (`Core/ImageHeader.cs` — a dependency-free PNG/JPEG/BMP header reader). Byte caps bound only the _encoded_ size: a few kilobytes of PNG can declare 60000×60000 pixels, and `new Bitmap(path)` commits the multi-gigabyte pixel buffer before any code gets a chance to object. Implausible declarations are refused outright; everything else is decoded scaled, on the Settings thumbnail path and on the boot path alike. The header is only what a file _claims_ — a lying one simply fails the decode, which every call site already catches — but that is enough to stop an unbounded allocation being made on a file's say-so.
-- **Text and colour strings are length-capped and every numeric field is clamped** to the exact bounds the Appearance editor enforces (`Core/ConfigStore.NormalizeSplash`, shared by config load and theme import). The editor can never produce `"SpinnerSize": 2147483647`; a shared theme or a hand-edited `config.json` can, and the boot cover is the one surface that must not fail to lay out. Over-long strings are truncated rather than rejected — losing a whole theme, images and all, over one field would be the worse outcome.
-- **Imports stage into a fresh temp directory**, never over the live splash assets, which only a later Save materializes. The staging directory is _owned_ for the lifetime of the Settings window that made the import — an ownership marker file held open with no sharing at all. The shell opens Settings in-process and more than one window can be open, so a second window's cleanup sweep must not delete a first window's not-yet-saved import; a file name or a timestamp cannot tell "still on screen somewhere" from "nobody will ever look at this again", an open handle can. Windows closes that handle when the process dies, so no directory can become immortal either.
+### Splash lessons
 
-### Saving splash images: two phases
+Big Picture's Chromium UI stops rendering while fully occluded, so an intro video that initializes under an opaque cover stays black. `Shell/BootSplash.cs` polls for the Big Picture window every 250 ms and starts fading the moment it appears; the first tick drops the layered alpha below 255, which lifts the occlusion. A no-activate splash did not help. After the splash closes, do not touch Steam: a `steam://open/bigpicture` re-activation during the intro kills the video.
 
-Picked images are copied into WSGM's own splash folder so the boot cover never depends on the originally picked file staying put (a removable drive, a cleared Downloads folder). That copy is a two-phase transaction (`Core/SplashAssets.cs`): phase one stages each image as a GUID-named sidecar beside the live file; phase two — only after the config write that points at it succeeded — promotes the sidecars with same-directory `File.Move`s. Doing it the other way round is exactly what this prevents: replace the images first and a failed config write leaves the persisted config naming an image that was already overwritten, or that never landed at all. The slow half runs _outside_ the cross-process config lock (a picked image can be tens of megabytes, and the per-transaction GUIDs make two concurrent savers unable to collide), so only `Load → Save → Commit` is serialized. A slot that could not be promoted is **reported**, not merely logged, so the save puts the previously persisted path back instead of claiming a success it did not achieve.
+The detection poll must not throw. Narrowing the blanket catch in `WindowFinder.FindProcessIds` let an exception escape, Big Picture was never detected and the cover sat over a black intro on every boot (device, two reboots, 2026-08-12).
 
-### Startup apps
+`Shell/SplashPolicy.cs` holds two rules. The splash is always shown on Game Mode entry, because it is the cancel surface. Its 120 s Big Picture timeout starts when Steam is actually asked, not when the cover goes up: the reference machine waits for a TV behind an HDMI switch, and a timeout measured from the cover would fire in the middle of exactly the wait the cover exists for.
 
-Companion tools (Handheld Companion, RTSS, …) are launched before Steam, each optionally elevated and optionally auto-relaunched if it dies mid-session (`Shell/StartupAppWatcher.cs`). _Device-learned:_ apps launched a few hundred milliseconds into a fresh session — right after a DPI change broadcast — can hang on startup; a configurable delay before the first app (default 3 s) plus a stagger between apps lets things settle. Since Explorer now genuinely runs at sign-in, Windows' own autostart entries fire too — WSGM skips its own startup entries whose process is already alive, so nothing double-launches.
+The "Switch to desktop" button cancels the waits while Explorer is still up. Once Explorer's exit has been requested it cannot be undone, so the button skips every game-mode side effect and completes an ordinary desktop transition without letting Big Picture start.
 
----
+### The splash is yours
 
-## 3. Steam integration: protocol URLs everywhere
+The cover is rendered from the `Splash` section of `config.json`; WSGM puts no branding on it. Text, spinner, background, logo and placement are configurable, and a look exports as a `.wsgmsplash` zip.
 
-WSGM is Steam-exclusive by design and never asks you where Steam is: it reads `HKCU\Software\Valve\Steam` → `SteamExe`, falling back to `HKLM\SOFTWARE\WOW6432Node\Valve\Steam` → `InstallPath` (`Core/Steam.cs`; read-only, never written). All control flows through `steam://` protocol URLs:
+That archive arrives from strangers, so `Core/SplashTheme.cs` treats it as hostile. Entry names must equal their own file name: a drive-relative `D:logo.png` has no separator yet is rooted, and `Path.Combine` discards the directory before it. Decompression is bounded by a counted copy, not the sizes the archive declares. Image paths in the JSON are replaced by what the import actually extracted, so a theme cannot point the Settings thumbnailer at a remote share. `Core/ImageHeader.cs` checks declared pixel dimensions before anything decodes, because a few kilobytes of PNG can declare a multi-gigabyte bitmap.
 
-| Action                                  | Mechanism                                                                     |
-| --------------------------------------- | ----------------------------------------------------------------------------- |
-| Start into Big Picture (cold)           | run `steam.exe` with `steam://open/bigpicture` **as a command-line argument** |
-| Focus / re-enter Big Picture            | `steam://open/bigpicture` as a protocol launch                                |
-| Leave Big Picture (Steam keeps running) | `steam://close/bigpicture`                                                    |
-| Quit Steam entirely                     | `steam://exit`                                                                |
+Saving picked images is two-phase (`Core/SplashAssets.cs`): stage GUID-named sidecars, write the config that points at them, then promote with same-directory moves, so a failed config write never leaves the config naming an image that was already overwritten.
 
-Why the cold-start special case: fired as a _protocol_ against a non-running Steam, the handler brings Steam up in desktop mode first and switches to Big Picture only after login — visibly janky. Passing the URL as an _argument_ boots straight into BP.
+## Desktop Mode
 
-Why protocols at all: they're **UIPI-proof**. A protocol launch reaches Steam regardless of who currently holds the foreground or at what integrity level.
+Desktop Mode is a complete resident session, not a reduced agent. Plugins, overlay, hotkey, chord, application monitor, performance services, permitted Steam integration and config watching all run. Explorer stays the shell: no takeover, no replacement tray host, no Game display posture, no startup-app sequence, no Big Picture request.
 
-"Big Picture is actually on screen" is detected by window class + owning process: a visible `SDL_app`-class window owned by a `steam`/`steamwebhelper` process in the current session (`Core/WindowFinder.cs`). Process existence alone is true long before anything renders.
+WSGM starts the windowed Steam client itself after the input-desktop barrier, so Steam inherits WSGM's integrity rather than the user's own autostart. `Shell/SteamExitPolicy.cs` decides what an observed Steam exit means: game mode needs Steam on screen, so it relaunches Big Picture or shows the overlay; a desktop session has Explorer, so it restarts the windowed client or does nothing, and never interrupts with the overlay. A deliberate "Close Steam" sets `SteamClosedByUser`, otherwise the session would start Steam straight back up.
 
----
+A notification icon (`Shell/DesktopTray.cs`) offers Open WSGM, Enter Game Mode, Settings and Exit WSGM. It is hidden in Game Mode and separate from Game Mode's `TrayHost`. Exit leaves the logon service installed. The Start Menu shortcut runs `WSGM.exe --shell --activate`; with Explorer running that starts the Desktop session, and a repeat launch tells the existing instance to open the Overlay.
 
-## 4. The Steam Input problem — and the Lease
+This mode exists because gaming PCs and DIY Steam Machines want WSGM's overlay, plugins and Steam ownership without giving up the desktop at sign-in. Game Mode is launched from it.
 
-This is the single most important discovery in the project.
+## Entering and leaving Game Mode from the desktop
 
-**The moment Steam Input's desktop profile activates, it swallows the controller from every API on the system** — XInput, DirectInput, raw HID, everything, for every process. Steam grabs the physical device and re-emits what its active profile dictates. A background app that "just reads the gamepad" stops seeing the real pad the instant a non-game window takes focus, because Steam switches to the desktop profile (which by default emits mouse/keyboard behavior).
+Entry is one cancellable transaction, `Shell/GameModeEntryTransaction.cs`. The order: record what to return to, run the entry actions, wait for every required display, persist the pending return layout, prepare the Explorer anchor, re-check the displays, exit Explorer, apply the layout, request Big Picture, commit.
 
-Things that do **not** work (all tried):
+Everything before Explorer leaves is undoable, so the splash offers Cancel and a failure puts the desktop back exactly as it was. The Explorer exit is the boundary: after it there is no cheap desktop to return to, the button becomes "Switch to desktop", and later failures compensate forwards. If Explorer refuses to exit, desktop mode is kept.
 
-- Reading XInput/DInput/HID directly while Steam Input is active — you get the profile's output, not the pad.
-- HidHide or similar filter drivers — wrong tool; the pad must remain visible to Steam.
-- "Just don't take focus" — an overlay you can't focus can't host a usable UI.
-- `steam://forceinputappid/480` — the undocumented "pin" that forces Steam Input onto Spacewar's passthrough profile. It _worked_, and shipped in earlier versions, but its edges were sharp: held at the wrong moment it makes Big Picture treat the pad as in-game input and go deaf; it survives your crashes _inside Steam_; and the pinned layout only emits a plain Xbox 360 pad, so OEM paddles and vendor buttons vanish.
+Big Picture is requested after the exit and after the layout, reversing the old order. Requesting it first was a latency optimisation for a Steam that was not running yet. In a resident session Steam is already up, the splash covers the whole transaction, and a Big Picture window created before the layout lands on the wrong display at the wrong scaling.
 
-What shipped instead is the **Steam Input Lease** (`native/SteamInput/` — a Rust library with a C ABI, designed and written for WSGM): while a lease is held, a gate running inside `steam.exe` **blocks controller access in that process**, leaving the physical device readable by WSGM directly (via SDL) — without changing Steam's active layout, profile, or anything the user configured.
+The display wait has no deadline, only cancellation. The reference setup puts a TV behind an HDMI switch; how long that takes is up to a person and consumer hardware, so a timeout would only fire on the honest case. `Shell/DisplayArrivalWaiter.cs` requires two identical observations a settle apart, because a monitor behind a switch enumerates, disappears and re-enumerates while the sink negotiates. `Interop/DisplayChangeWindow.cs` is a hidden top-level window that hears `WM_DISPLAYCHANGE`, which a message-only window never does; it only shortens the wait, and a five-second backstop poll keeps the wait correct when no broadcast arrives.
 
-### Getting the gate into Steam without injecting
+Leaving: pause the Steam monitor, close Big Picture, restore the layout the session owes the desktop, start Explorer through the anchor, run the leave actions, resume monitoring and supply the windowed client. The layout goes back before Explorer because Explorer sizes its taskbar and icons to whatever the displays say when it starts. Leave actions run only after Explorer recovery succeeds.
 
-The gate used to be injected. It is not any more, and WSGM no longer writes into a running process at all: the C ABI's `allow_injection` defaults to false and `Core/SteamInputBlocker.cs` sets it explicitly, so this is a property of the code rather than a promise.
+`AppConfig.GameModeLaunch` holds four ordered lists of plugin action steps, run on entering Game Mode, leaving it, desktop startup and desktop wake (`Shell/PluginActionSequence.cs`). Entry stops at the first step that did not succeed; the other three run every step and report failures. Nothing is ever retried: a `Dispatched` or `Unconfirmed` outcome means the command may already be on the wire. Compensation before the boundary runs the leave actions whenever an entry step was dispatched or uncertain, but a `Rejected` step changed nothing and earns none; an IR burst there would move a switch nobody asked to move. Desktop startup and wake are coalesced by `Shell/DesktopActionAdmission.cs`: one run at a time, a five-second cooldown, never while Game Mode is active or a transition is in flight, because the notifications around a sleep overlap.
 
-Instead the payload is deployed as a **search-order proxy DLL** into Steam's own install directory, under a name Steam resolves through the default DLL search order (`XInput1_4.dll` first, `dinput8.dll` as a fallback), and **Steam loads it itself** at startup. Three things were verified against a live client before relying on this: nothing in `steam.exe` hardens the search order (no `SetDefaultDllDirectories`/`AddDllDirectory` anywhere, statically or dynamically), neither name is a KnownDLL, and nothing in Steam's directory statically imports XInput or DirectInput — so a missing export degrades a `GetProcAddress` to NULL instead of failing a load outright. ValvePlug has shipped against the same vector for years.
+## Restoring Explorer
 
-Deployment (`Core/SteamInputShim.cs`) has three rules that are each a real failure if undone:
+An Explorer started by the de-elevating scheduled task inherits the Task Scheduler's job, and desktop launchers such as Mod Organizer 2 then fail `CREATE_BREAKAWAY_FROM_JOB` with error 5. So the task is recovery, not the normal path.
 
-- **Never overwrite a file it cannot prove is its own.** ValvePlug and Special K claim the same file names. Ownership is established by scanning the file's own bytes for the payload's export name — not by trusting a sidecar stamp, which can be orphaned when another tool or a Steam update replaces the file. Unreadable counts as _not ours_.
-- **Turning the feature off parks the file aside** (renames it to `.dlld`) rather than deleting it, because a rename inside one directory succeeds even while Steam has the DLL mapped, and a replace does not.
-- **A stale copy is only replaced at a Steam cold start**, the one moment in a session when Steam provably does not have it mapped.
+Immediately before each orderly exit, WSGM resolves the `Shell_TrayWnd` owner and accepts it only if `GetShellWindow` names the same process, its image is `%WINDIR%\explorer.exe`, it is in the current session, at medium integrity and not in a job. Under that process it starts one medium, jobless anchor (`Core/ExplorerShellAnchor.cs`, installed as `WSGM.ShellAnchor.exe`) before the old shell exits. The anchor accepts one authenticated per-session `start` command for the fixed Explorer path and nothing else.
 
-The gate resolves the _real_ system module by full `System32` path, never by base name: once our image is resident as `xinput1_4.dll`, a bare-name load returns **us**, because the loader keys already-loaded modules by base name and never searches at all.
+Owner loss is judged strictly. Pipe EOF alone is not loss; the anchor keeps its role until the retained owner process exits or the stop event fires. On abnormal WSGM loss it waits briefly for another recovery actor, checks the session is still active, and only then restores Explorer.
 
-### The hang that taught us to do nothing at load
+Success is the observed taskbar owner, not the created pid. The transition completes when `GetShellWindow` and `Shell_TrayWnd` share one owner for a stable 500 ms and that owner passes the same checks again. A medium Explorer in a job is a degraded desktop; a wrong-image, elevated or unsettled taskbar is a failure. Once an anchor request may have crossed the pipe, WSGM never dispatches the scheduled task as a second creator and never recreates `TrayHost` while a late shell may still appear.
 
-Under injection, the gate installed its hooks against a fully started, quiescent Steam. As a proxy it is mapped during Steam's _own_ startup, and that changes everything — MinHook's `MH_ApplyQueued` suspends every thread in the process to patch safely, and doing that while the loader lock is being taken constantly hung Steam on the first cold boot after an install. Completely: no window, unkillable by `steam://exit` or a process-tree kill, Task Manager required. So hook installation is deferred to the **first lease**, and the payload stays entirely inert until WSGM actually asks for a block.
+The scheduled task is last resort when no anchor request was dispatched, and its result is always reported as degraded, even when the Explorer it produced happens to be jobless. Shutdown keeps the anchor alive until the desktop is verified.
 
-That was necessary but not sufficient, and the second failure is the more interesting one. Steam still hung on **every** cold boot — before any lease existed, with every hook still deferred. The cause was a **livelock**, and it came down to ordering:
+## Steam autostart takeover
 
-The gate's self-identity guard fails closed while its own module handle is unknown, so it refuses to hand back a module it cannot prove isn't itself. That handle was recorded on a worker thread — which cannot run until the loader lock is released. In the window before it did, every controller query re-loaded the real `System32` XInput from scratch, was rejected as possibly-us, and cached nothing. SDL probes four controller slots and retries, so that became a burst of full loader transactions on Steam's own startup thread, starving the very lock the worker needed in order to end the window. Nothing inside the process could break the cycle.
+A Steam that Windows started first does not have WSGM's integrity, and Steam Input silently loses its reach over elevated windows. Owning how Steam starts is WSGM's own behaviour, so this is the recorded exception to "Settings configures WSGM itself only" (maintainer, 2026-09-12).
 
-Two device observations named it as a livelock rather than a deadlock: a warm second start always worked (the module is in Windows' standby list by then, so each repeated load is fast enough that the worker wins the gap), and **holding the stick up through startup also let Steam come up** — input arriving from outside satisfied Steam's controller enumeration by a path that wasn't the failing probe, which stopped the retry burst.
+`Core/SteamAutostart.cs` scans `Run` values in HKCU and HKLM including the 32-bit view, shortcuts in either Startup folder, and scheduled tasks with a logon trigger. Tasks are read as XML from `schtasks /Query /XML`, because the table output is localized. Matching compares the resolved executable against Steam's own path, and an unquoted command is resolved the way Windows does it, by successive prefixes rather than the first space.
 
-The fix is one line: record the handle in `DllMain`, from the `HINSTANCE` the loader has already handed us. It costs nothing and adds no loader call. A 100 % failure rate became zero in ten consecutive boots.
+`Core/SteamAutostartTakeover.cs` disables an entry the way Task Manager's Startup tab does: it writes Windows' own `StartupApproved` bytes, or disables the task. Nothing is deleted. The previous state is recorded in `SteamAutostartDisabled` before the write, so an interrupted takeover is still undoable; the write is confirmed by readback, and an unconfirmed one stays pending. Restore only undoes an entry that still carries WSGM's own value, so a decision the user made afterwards wins.
 
-The lesson generalizes beyond this project: **a proxy DLL runs during its host's startup, not after it.** Anything it does at load competes with the loader, and "do nothing until asked" is the only safe default.
+HKLM and task changes need elevation and go through the `--disable-steam-autostart` one-shot, which rescans and takes no name from its command line. A sign-in never prompts: an unelevated re-check disables user-scope entries and warns about the rest. The elevated route is only taken from Quick Setup or Settings > System "Take over again". `--restore-steam-autostart` runs from the elevated uninstall restore.
 
-The rules that make it safe (encoded in `Core/SteamInputBlocker.cs`):
+## Elevation and de-elevation
 
-- **Scoped to the overlay/taskbar lifetime.** Acquired before a focused WSGM surface opens, released after the last one closes — never held while the user is actually in Big Picture or a game.
-- **Crash-proof by construction.** The lease is an open named-pipe connection; if WSGM dies, Windows closes the pipe and the gate releases itself. No recovery path has to remember to clean it up.
-- **Release requests controller rediscovery** from Steam, so the pad hands straight back.
-- **Failures fail open.** No resident payload — Steam Input management switched off, or Steam not restarted since deployment — means there is simply nothing to connect to, and the surface opens unblocked rather than not opening.
+UIPI is the reason: a medium-integrity process cannot send input to, inject into, or take foreground from a high-integrity one, so an unelevated Steam goes dead against elevated games. Steam has no "run elevated" switch, but children inherit elevation, so an elevated WSGM yields an elevated Steam. WSGM's own overlay and edge swipes ride the same chain.
 
-A **Steam Input management** toggle (Settings → Steam) owns the whole feature. Off parks the file and leaves Steam's directory alone.
+`Core/ElevationPolicy.cs` is one rule for both callers. WSGM wants elevation when Steam is already elevated (including a `RUNASADMIN` compat flag), when an enabled startup app is marked elevated, when device integration is on, or when WSGM starts Steam at its own integrity, which is the default. `SteamLaunchUnelevated` removes that last reason and sends the cold start through the de-elevating task. `Core/SelfElevation.cs` relaunches on the rule and `BootManifestWriter` projects it, so a shortcut start and a sign-in start land at the same integrity. The logon service elevates through the linked token, silently; otherwise `SelfElevation` does a `runas` relaunch, one UAC prompt.
 
-### The per-game Input Block
+Getting down is harder. The textbook `TokenLinkedToken` route fails with error 1346 from user land; it needs `SeTcbPrivilege`. What works is a one-shot scheduled task with `InteractiveToken` logon and no `RunLevel` (`Core/UnelevatedLauncher.cs`). The task XML must be UTF-16, and `/NoUACCheck` is never shipped because EDRs flag it. Windows 11 Explorer usually de-elevates itself; `ExplorerControl` verifies 5 s after a start and repairs through the task only on blocking recovery paths.
 
-The same machinery has a user-facing sibling. `WSGM.Launch.exe --input-lease -- %command%` wraps a single game and holds a lease for exactly as long as that game's process tree lives, for titles that double-input or fight Steam Input's remapping. Steam takes the pad back the moment the game exits.
+### The per-game wrapper
 
-There are two lease modes, and they differ only in delivery: `--input-lease` connects to the resident proxy and never injects, while `--input-lease-inject` injects and is the only route in the shipped product that can. The Tools tab picks between them from the Steam Input management setting **at apply time**, so the value a game carries always names the route it will actually take.
-
-Without de-elevation in play, the wrapper hands the launch to the native library, which starts the game suspended, assigns it to a Windows job object and resumes it — so a launcher that spawns the real game and exits still keeps the lease open for the thing you actually care about.
-
-You do not paste this yourself — WSGM writes it into Steam for you (§21).
-
----
-
-## 5. The quick-access overlay
-
-A Steam-QAM-style panel slides in from the right edge (`Overlay/`), leaving the game visible. Opened by gamepad chord, keyboard hotkey, or touch edge-swipe.
-
-### Three tabs, and the shoulder buttons that cycle them
-
-Earlier versions listed every action flat. The panel now carries a tab strip under its header (`Overlay/OverlayWindow.axaml`) with three groups: **Session** (Big Picture, desktop mode, leave Big Picture, quit Steam), **Tools** (Settings, Task Manager, and the in-place sub-views of §22 — the tab builder, card manager, artwork changer, launch-fix picker and card formatter) and **Power** (the keep-awake control and idle timeouts of §24, standby, hibernate, restart and shut down, with the four power actions in a section of their own so they do not read as a continuation of the timeout rows above them). Four mechanics are worth naming, because each of them is a rule the rest of the UI follows too:
-
-- The three panels are **always alive** and toggled by visibility — never rebuilt on selection. A rebuild would destroy the button sitting under the gamepad cursor, the same reason the taskbar reconciles its tiles in place (§6).
-- **LB/RB cycle the tabs, wrapping at both ends.** They arrive as two optional callbacks on `Input/GamepadNavigation.cs` (`tabPrevious`/`tabNext`), so the shoulder buttons stay unhandled in any window that does not wire them. Button events are edge-triggered, so one physical press is exactly one tab step.
-- **The panel always reopens on Session.** The reset hangs off window activation, which covers both a fresh open and a re-summon (hotkey or swipe) of a panel still standing on another tab.
-- **A tab switch lands focus on the new tab's first row.** Without it, the next D-pad press falls back to the window's first focusable element — the header's close button, which is not what the user was reaching for.
-
-### Focus model
-
-The overlay **takes focus deliberately**, Game-Bar-style — the game stops receiving input while the panel is open. This is only viable _because of the Steam Input Lease_ (§4): with the lease held, the pad remains readable even though a non-game window has focus. Without it this design is impossible — that's the dependency chain that makes everything hang together.
-
-On dismissal, focus restore is strictly gated: the overlay calls back the window that was foreground when it opened (exclusive-fullscreen games sit minimized after losing focus) **only** when no overlay action redirected focus elsewhere and only in game mode. App-switching from the overlay depends on the switched-to window _staying_ foreground, so every focus-redirecting action suppresses the restore. Mode-switch buttons are ignored while an Explorer transition is already in progress (§2) — the state they'd act on is in flux.
-
-### The Avalonia touch-promotion bug (ghost clicks)
-
-Root-caused in Avalonia's source: Avalonia never marks touch raw input as handled, so `WM_POINTER` falls through to `DefWindowProc`, which **promotes the tap into a synthesized mouse click delivered _after_ the tap**. If the tap closed the overlay, the ghost click lands on whatever was underneath — pressing buttons in your game.
-
-Two defenses, both mandatory:
-
-1. Every touch-facing window installs a WndProc hook that eats mouse messages tagged with the touch-synthesis signature (`GetMessageExtraInfo() & 0xFFFFFF00 == 0xFF515700`, the documented `MI_WP_SIGNATURE`). Real mouse input passes untouched.
-2. Window `Close()` is **deferred by 150 ms** after a dismissing tap — the window must still exist when the promoted message arrives so the eater can consume it.
-
-### Tap-outside dismissal
-
-Dismiss-on-deactivate is the obvious implementation and it's wrong here: app-cycling deactivates the panel while it must stay open. Instead, tap-outside is detected by **observing** the raw touch stream (§7) and hit-testing contact points against the panel rectangle — no focus semantics involved.
-
-### DPI across mode switches
-
-Game mode forces 100 % display scaling while the desktop typically runs 125–200 % (§9), so WSGM's surfaces upscale themselves to the desktop DPI to stay touchable. _Device-learned:_ the scale factor must come from **the window's own DPI** (`DesktopScaling`), not from Avalonia's screens cache — that cache only refreshes when an Avalonia window is alive to receive the display-change message, and during a mode switch WSGM is headless. The stale cache made the overlay keep its desktop size after returning to game mode.
-
-### One accent, every surface
-
-The UI accent colour is user-configurable (`Themes/AccentPalette.cs`), and applying it is two things at once: FluentAvalonia's `CustomAccentColor` is set so the theme regenerates its own shade ramp, and WSGM's `Hc*` accent tokens are shadowed in `Application.Resources`, which every `DynamicResource` consumer re-resolves live. It is applied in three places — at application start, before any window exists, so every mode paints the right colour from the first frame; when Settings saves; and from the shell's `config.json` watcher, so saving from a Settings window recolours the running shell's panel and taskbar without a restart.
-
-Two details that are not cosmetic. The accent is forced fully opaque, because a translucent global accent is never composited as authored anyway and a low alpha would corrupt the next decision. And the **foreground drawn on top of the accent is chosen by relative luminance**: black wins over white when its WCAG contrast ratio against the accent is the higher of the two, which reduces to a luminance threshold. Users pick pale accents; the labels on them have to stay readable without anyone hand-tuning a second colour.
-
-Settings itself was rebuilt on the same idiom: five always-alive pages (System, Steam, Startup, Quick access, Appearance) behind the same bumper-cyclable tab strip, in a dense two-column layout with a status strip along the bottom. The Appearance page is where the splash editor, its full-screen preview, its theme import/export (§2) and the accent picker live.
-
----
-
-## 6. The game-mode taskbar and the tray host
-
-A bottom-edge swipe in game mode slides up a full-width bar spanning the primary display's bottom edge (`Overlay/TaskbarWindow.axaml`, `Shell/TrayHost.cs`). Three zones: a **WSGM button** on the left that opens quick access; the **open-window tiles** in the middle (fixed 44 px, an accent underline under the active window, dimmed while it is minimized), starting right after that button and staying put as windows come and go; and a **status cluster** on the right — tray icons, Wi-Fi, Bluetooth, battery, and the clock over the date.
-
-Two pieces make this work in a session without Explorer:
-
-- **WSGM hosts its own `Shell_TrayWnd`.** `Shell_NotifyIcon` finds "the tray" by window class name — game mode has no Explorer taskbar, so without a stand-in, apps that close to the tray simply lose their icons. `TrayHost` registers a window class literally named `Shell_TrayWnd` (plus the `TrayNotifyWnd` child), parses the `WM_COPYDATA` wire format, and broadcasts `TaskbarCreated` so running apps re-register their icons.
-- **The UIPI gate:** WSGM usually runs elevated (§8), and an _unelevated_ app's `Shell_NotifyIcon` message is silently dropped by UIPI at an elevated window — unless `ChangeWindowMessageFilterEx(WM_COPYDATA, MSGFLT_ALLOW)` is applied to the tray window. No shipped replacement shell runs elevated, so this gate is WSGM-specific and took its own device round to find.
-
-Hard rule: WSGM's tray host and Explorer's taskbar must **never coexist** (two `Shell_TrayWnd` windows fight over `FindWindow` and icons land unpredictably). The host is destroyed before Explorer starts for desktop mode and recreated only after Explorer verifiably exited — which is precisely why §2's exit _waits_ for the processes to be gone instead of fire-and-forgetting. Tile refreshes reconcile in place; a wholesale rebuild would destroy the focused button under the gamepad cursor.
-
-### Why both icon strips scroll
-
-The bar's grid is `Auto,*,Auto`, and both variable-length strips are bounded inside it. That shape is a correction, not a preference.
-
-The tile strip used to be the `Auto` column between two star columns: it was measured first and took whatever it asked for, so a session with enough open windows grew the middle zone past the bar and pushed the home button and the whole status cluster off screen — roughly 18 tiles is enough at 1280×800 logical pixels, and 1280×800 (a Steam Deck) is WSGM's supported floor, with game mode forcing 100 % scaling (§9) so nothing shrinks to make room. The two fixed zones are now measured first and the tiles live in the single star column, bounded by whatever is left; past that they scroll horizontally and keep their fixed size at every count.
-
-The tray strip has the same problem for the same reason — its length is not WSGM's to control, because the `Shell_TrayWnd` host collects whatever the running apps decide to register — so it is bounded too, at a fraction of the bar's inner width, and scrolls inside that budget. It keeps its **own** viewport rather than sharing the tiles' one: a shared viewport would make the tray's on-screen position depend on how many windows are open, and a busy session could push the tray out of sight behind the app tiles entirely. Everything to the right of it — the radio buttons, the battery, the clock — is fixed-size and therefore always fully visible and hittable, which is the entire point of the budget. The cost is width the tile strip does not get, which the tiles absorb by scrolling, which they already do.
-
-Controller focus is scrolled into view explicitly in both strips: `Focus(Directional)` does not raise `RequestBringIntoView` on its own, so a tile that had scrolled out of its viewport would otherwise take focus invisibly.
-
-### What the status cluster reads
-
-`Shell/SystemStatus.cs` feeds the right zone from a 1-second UI-thread timer: clock and date from the system clock; battery from `GetSystemPowerStatus`, with the indicator hiding itself entirely when there is no system battery or the driver reports the "unknown" markers (a desktop or DIY Steam Machine shows no battery rather than a wrong one); and Wi-Fi state from the flat `wlanapi` (`WlanOpenHandle`/`WlanEnumInterfaces`, no COM or WinRT — see §12 on the runtime). The interface list is walked over **every** record and reports connected when _any_ interface is, so a disconnected onboard adapter cannot mask a connected USB one. The Wi-Fi read runs every fifth tick: it opens a WLAN handle, and an icon tint does not need one per second. Any failure — service down, no adapter, missing DLL — degrades to "state unavailable" and a neutral button.
-
-Those two buttons are full radio control panels now — Wi-Fi networks and Bluetooth pairing, built on a native helper that owns the WinRT/COM calls this NativeAOT process cannot make itself. That system earned its own section: §13. The status cluster also grew an **eject tile** (present only while removable storage is) and an **audio panel** — §15 and §14.
-
----
-
-## 7. Touch gestures and controller input
-
-### Touch: observation, never interception
-
-Edge swipes are implemented with **raw input observation only**: `RegisterRawInputDevices` with `RIDEV_INPUTSINK` on the HID digitizer usage page (`Overlay/TouchSwipeMonitor.cs`), parsing contact reports with the `HidP_*` APIs. No low-level mouse/keyboard hooks (the only LL hook in the codebase exists for the few seconds of explicit shortcut recording in Settings); the digitizer stream is observed and Windows and the foreground app receive everything untouched. `RIDEV_INPUTSINK` delivers the stream without focus — the shell is a background process while a game runs.
-
-### Controller
-
-SDL3 (via plain-DllImport C# bindings — see §12 on AOT) owns gamepad access in a single process-wide event pump (`Input/SdlGamepads.cs`), with background events enabled so pad input flows without window focus. A UI-thread 16 ms poll produces edge-triggered button events with directional auto-repeat, plus full-state events for chord detection. **Chords are per-physical-pad** (matching Handheld Companion's semantics), with an optional hold requirement. **Gamepad navigation** drives any WSGM window: D-pad/stick moves focus through the tab order, A activates, B goes back; text boxes are skipped so focusing them can't pop the touch keyboard mid-navigation.
-
-### Hardware volume buttons: another shell responsibility
-
-Physical volume up/down/mute buttons work on the normal desktop because Explorer owns the shell-side handling for unclaimed multimedia commands. In game mode there is no Explorer, so WSGM registers a **shell-hook window** (game mode only) and handles `HSHELL_APPCOMMAND` volume commands against the default audio endpoint. The Core Audio COM work lives in a small native helper (`WSGM.VolumeControl.dll`) because the NativeAOT shell keeps managed COM interop disabled. The handler is deregistered before Explorer starts for desktop mode, so there is never a double volume step.
-
-A top-center volume OSD appears for two seconds — topmost but **non-activating and click-through**, so it cannot take focus or disturb a game. The only visual gate is `SHQueryUserNotificationState`: a confirmed `QUNS_RUNNING_D3D_FULL_SCREEN` (true exclusive fullscreen) suppresses the visual; `QUNS_BUSY` must _not_ suppress it, because Big Picture and borderless-fullscreen games report it. The volume change itself is always applied.
-
----
-
-## 8. Elevation, UIPI, and getting back down
-
-**UIPI** (User Interface Privilege Isolation) is the rule that makes elevation a system-design problem: a medium-integrity process cannot send input to, inject into, or take foreground from a high-integrity one.
-
-The reason WSGM elevates at all is **Steam**:
-
-- **Steam Input synthesizes input.** If a game runs elevated and Steam doesn't, Steam Input's output never reaches it — UIPI silently drops it, and the pad goes dead exactly in the games that need it.
-- **The Steam Overlay injects into the game process.** An unelevated Steam cannot inject into an elevated game.
-
-Steam has no "run elevated" switch, but Windows elevation is **inherited by child processes** — an elevated WSGM yields an elevated Steam (and elevated startup apps). The same chain keeps WSGM's own overlay and raw-touch gestures alive over elevated foreground windows. WSGM also detects a Steam install marked "Run as administrator" (`RUNASADMIN` compat flag) and matches its elevation automatically.
-
-How WSGM _gets_ elevated, in order of preference:
-
-1. **The logon service** (§1) launches it with the user's elevated **linked token** — silent, no UAC. This is the SeTcbPrivilege exception to the rule below.
-2. The in-process fallback (`Core/SelfElevation.cs`): a `runas` relaunch (one UAC prompt), with the unelevated parent staying alive as the watched process.
-
-### The de-elevation problem
-
-Elevated processes spawn elevated children — so an elevated WSGM starting Explorer for desktop mode would produce an **elevated Explorer, which breaks UWP**: no touch keyboard, broken store apps. Getting _down_ from elevation is genuinely hard:
-
-- The textbook route — `GetTokenInformation(TokenLinkedToken)` → `CreateProcessAsUser` with the unelevated linked token — **fails with error 1346** from user land: it requires `SeTcbPrivilege`, which normal admin processes don't have. (The logon service _does_ have it — that's why the same token dance is legal in §1 but not here.)
-- What works: a **one-shot scheduled task** (`Core/UnelevatedLauncher.cs`) with `InteractiveToken` logon and _no_ `RunLevel` — the task runs as the logged-in user at medium integrity. Gotchas: the task XML **must be UTF-16** (schtasks rejects UTF-8 XML), and never ship `/NoUACCheck` (EDR products flag it).
-- Windows 11's Explorer usually **de-elevates itself** when launched elevated; WSGM verifies ~5 s after starting it and repairs via the scheduled task only if an elevated Explorer is actually present.
-
-### The per-game de-elevation
-
-Some games refuse to _start_ elevated at all — and they inherit elevation from Steam, which inherited it from WSGM. The fix is `WSGM.Launch.exe --deelevate -- %command%`. The elevated wrapper hands the real command to a medium-integrity child through the same scheduled-task mechanism, stays alive for the game's lifetime (so Steam's "running" state and close-from-Steam still work), and preserves the game's arguments, environment, and working directory.
-
-Four things all had to be right for this to actually work once Steam is elevated — each was a separate device-learned failure, and only all four together make it go:
-
-- **It must be a console app, not a windowless GUI.** A `WinExe` (no console window) launch wrapper is treated by Steam as a _game_ and gets Steam Input hooked into it, which kills it before it can even log. The wrapper is a **console subsystem** exe on purpose; the CLI window it shows is the price of not being mistaken for a game.
-- **The IPC pipe must be granted to the user SID, not `CurrentUserOnly`.** The elevated parent talks to its medium child over a named pipe. .NET's `PipeOptions.CurrentUserOnly` grants the pipe to the token's _owner_ — and for an **elevated** admin that owner is `BUILTIN\Administrators`, a deny-only SID in the child's filtered medium token, so the child's connect fails "Access is denied." The pipe is created with an explicit ACL granting `WindowsIdentity.User` instead, which is enabled in both tokens.
-- **The child launches the game with `__COMPAT_LAYER=RunAsInvoker`.** Many of these targets carry a `RUNASADMIN` compatibility flag or an admin-requesting manifest, and a _medium_ `CreateProcess` — which is what a de-elevated child must use — fails such a target with `ERROR_ELEVATION_REQUIRED` (740), because `CreateProcess`, unlike `ShellExecute`, cannot elevate. `RunAsInvoker` tells Windows' compatibility engine to drop the elevation requirement and run the target at the caller's (medium) integrity — which is exactly the de-elevation intent.
-- **Non-Steam (custom) shortcuts need a different field.** For a normal Steam title the launch option above works. For a **custom / non-Steam shortcut**, Steam quietly ignores an exe-replacement launch option and runs the original target anyway (it even mangles the command line, so the wrapper never starts). There, the wrapper goes in the shortcut's **Target** and the real program's path in **Launch Arguments**. WSGM applies that layout for you.
-
-Because all of this only matters when Steam is genuinely elevated, the path lay dormant for a long time — a non-elevated Steam launches the game directly and never touches the pipe or the compat layer at all.
-
-### One wrapper, both jobs
-
-De-elevation and the Input Block are the same executable, `WSGM.Launch.exe`, selected by flag — and they compose, because plenty of awkward titles need both:
+`WSGM.Launch.exe` is the single wrapper for games that reject elevation or need a Steam Input lease:
 
 ```
-"…\WSGM.Launch.exe" --deelevate --input-lease -- %command%
+"...\WSGM.Launch.exe" [--deelevate] [--input-lease | --input-lease-inject] -- %command%
 ```
 
-**The lease is the outer layer, and that ordering is not arbitrary.** The Steam Input gate is injected into the running `steam.exe`, which under game mode is elevated — and a medium-integrity process cannot write into an elevated one. So the lease is taken by the elevated wrapper _before_ it hands anything down to medium integrity, and released after the medium child reports that the game has exited. Reversing the two would put the injection on the wrong side of the integrity boundary and it would simply fail.
+`--input-lease` holds the lease through the resident shim and never injects; `--input-lease-inject` is the only route that injects. The wrapper stays alive for the target's lifetime, preserves arguments and working directory, and stops the target tree if Steam terminates it. It waits on a job object, never the process: a game behind a launcher exits its root seconds in, and waiting on that released the lease mid-session.
 
-If the lease cannot be acquired, the wrapper **still launches the game** and says so in its log. A controller Steam refuses to let go of is an annoyance; a game that will not start is a broken machine.
+Four invariants when Steam is elevated, each a separate device-verified failure (2026-08-12):
 
----
+- The wrapper is a console executable. Steam treats a windowless `WinExe` as a game and hooks Steam Input into it; the wrapper died before it could log.
+- The handshake pipe grants `WindowsIdentity.User` explicitly. `PipeOptions.CurrentUserOnly` on an elevated server grants `BUILTIN\Administrators`, deny-only in the child's filtered token, so the connect fails "Access is denied".
+- The medium child launches with `__COMPAT_LAYER=RunAsInvoker`. Without it a `RUNASADMIN` target fails a medium `CreateProcess` with error 740.
+- Non-Steam shortcuts take the wrapper as Target and the real program as Launch Arguments, because Steam ignores an exe-replacing launch option there. `Core/SteamLaunchConfig.cs` writes that layout into the running client.
 
-## 9. Machine settings: change exactly, restore exactly
+Every controlled child environment removes `SDL_GAMECONTROLLER_IGNORE_DEVICES`. Steam sets it to hide direct controllers from SDL, and that also suppresses WSGM's VIIPER virtual pad regardless of lease success.
 
-Game mode wants a few machine-level tweaks. The iron rule: **snapshot before the first write, restore the snapshot exactly, survive crashes.** Snapshots persist in `%LOCALAPPDATA%\WSGM\config.json` precisely so a recovery process can restore what a crashed session changed.
+The lease is the outer layer: the elevated parent acquires it before the de-elevation hand-off and releases it after the medium child reports exit, because a medium process cannot inject into elevated Steam. A lease failure logs, tells the user and launches anyway. An impossible de-elevation (UAC off, no limited token) also fails open, but only when the parent's own token says so; a forged failure tag from another same-user process is refused. `launch.log` records the variable's disposition, the target filename and the lease outcome under the wrapper pid, never the environment block.
 
-- **UAC prompts** (optional, user-consented): `ConsentPromptBehaviorAdmin` and `PromptOnSecureDesktop` set to `0` via an elevated one-shot (`--set-uac-silent` / `--restore-uac`); originals snapshotted. `EnableLUA` is read for status display but never written — UAC itself stays on. (With the logon service launching WSGM elevated, this toggle matters less than it used to, but elevated actions started _mid-session_ still benefit.)
-- **Lock-on-wake** (optional): the per-scheme CONSOLELOCK power setting, AC and DC values individually snapshotted (schemes genuinely differ; a flattened restore destroys configuration), applied via `powercfg` with checked exit codes; a pre-existing policy override is snapshotted too and only deleted on restore if WSGM created it.
-- **Display settings**: what began as a DPI-only override now covers resolution, refresh rate, scaling and HDR, per monitor, with separate Desktop and Game values. That is its own subject — see §23. The original DPI-only behavior survives as one of its four modes, including the crash-safe rule that made it work: scales are **persisted first, then changed**, because a crash between "set" and "save" would otherwise strand the user at 100 % forever.
-- **Device posture / touch keyboard: hands off.** Earlier versions managed `ConvertibleSlateMode` and `TouchKeyboardTapInvoke` to tame the touch keyboard — that turned out to be the wrong layer entirely and is now forbidden: **Windows owns posture**, and the correct fix for game-mode touch features was letting Explorer initialize the session (§1). Current builds only carry a one-time cleanup that restores values older builds changed.
+## Machine settings: change exactly, restore exactly
 
-The `StartupToGamingHome = 0` guard (`GamingConfiguration` key) is still written — with Explorer as the boot shell again, the Xbox Full Screen Experience would otherwise compete for the session at sign-in. Snapshotted and restored like everything else.
+Snapshot before the first write, restore the snapshot exactly, survive crashes. Snapshots live in `config.json` so a recovery process can undo what a crashed session changed.
 
----
+- UAC prompts (optional): `ConsentPromptBehaviorAdmin` and `PromptOnSecureDesktop` set to 0 through the elevated `--set-uac-silent` / `--restore-uac` one-shots (`Core/UacSettings.cs`). `EnableLUA` is read for display and never written; UAC stays on.
+- Lock-on-wake (optional): `Core/LockScreenSettings.cs` snapshots every power scheme's console-lock AC and DC values, the policy override and `NoLockScreen`, persists them, then writes, through the `--disable-lock-on-wake` / `--restore-lock-on-wake` one-shots.
+- Display scaling (`Core/DisplayScale.cs`): the Default posture captures every per-display scale, persists it, and only then drops to 100 %. Capture-then-set keeps a crash between the two from stranding the user. A Custom layout is a separate subject.
+- `StartupToGamingHome = 0` (`Core/ShellRegistration.cs`, HKCU): with Explorer the boot shell, the Xbox Full Screen Experience would otherwise compete at sign-in. Snapshotted and restored like everything else.
+- Device posture: hands off. Nothing in 2.0 reads or writes `ConvertibleSlateMode` or `TouchKeyboardTapInvoke`. Windows owns posture.
 
-## 10. Updates and installation
+## Install, update, uninstall
 
-The installer (Inno Setup) now **requires administrator rights** — the logon service is machine-wide: its binary lives in Program Files (a SYSTEM-launched exe must never sit in a user-writable directory), and registering/stopping it needs the SCM. The app itself stays per-user in `%LOCALAPPDATA%\WSGM\bin`. This is a deliberate single-user-device tradeoff: run the setup from the account that uses the device.
+The installer is `PrivilegesRequired=admin` because the service lives in Program Files and needs the SCM. The app stays per-user in `{localappdata}` and HKCU. Run setup from the account that uses the device.
 
-Update ordering is load-bearing (all device-learned):
+Setup asks which machine, not which components: Minimal (core, Game Mode start), MSI Claw 8 AI+ A2VM (core, device, controller, integration on), Desktop first (core, Desktop start), plus Custom, which names no mode. Which bytes install is Inno's job; what the first run does is `--profile=`, applied by `Core/InstallProfile.cs` only when the machine has no `config.json`. Re-running setup is how people repair and upgrade, and a mode that rewrote the start mode each time would undo Settings behind their back.
 
-1. **Stop the service first** (`sc stop`). With the service's watchdog alive, killing WSGM mid-update looks exactly like a crash — the watchdog starts Explorer, and the post-update restart lands in desktop mode instead of game mode. Stopping the service first also frees its binary for replacement.
-2. Signal the named, **manual-reset** event `Local\WSGM.ExitForUpdate` (explicit DACL: Everyone gets `EVENT_MODIFY_STATE | SYNCHRONIZE`). One `SetEvent` releases **every** WSGM instance — including elevated ones an installer could never `taskkill` — and they exit gracefully, releasing the Steam Input lease on the way out. Two lessons encoded here: auto-reset events wake exactly _one_ waiter (with shell + settings both running, one survived), and `CreateEventW` on an existing event demands `EVENT_ALL_ACCESS`, which our own restrictive DACL denies — the fallback is `OpenEventW(SYNCHRONIZE)`.
-3. Wait on the shell mutex, `taskkill` stragglers, copy files, re-register the service, and restart WSGM in its previous mode (decided by a mutex check taken _before_ anything was killed).
+Update order:
 
-### Quick Setup on first run
+1. Record whether the shell is running (mutex `Local\WSGM.Shell`).
+2. `sc stop WSGMLogonService`. A live watchdog would see the killed WSGM and start Explorer mid-update.
+3. Signal the manual-reset event `Local\WSGM.ExitForUpdate`. One `SetEvent` releases every instance, elevated ones included. WSGM asks Steam and the wrappers to exit under a 10 s pre-stop, then runs its own 10 s cleanup so the mapped Steam Input payload is replaceable. Stragglers get `taskkill`, `WSGM.exe` only, in the installer's session.
+4. Retire the shell anchor only after it publishes `Local\WSGM.ShellAnchor.RecoverySettled`; without that, setup defers the file rather than kill the only remaining desktop-recovery owner.
+5. Refuse replacement while Steam or a launch wrapper remains. Setup never terminates either tree.
+6. `[Run]`: `WSGM.exe --setup`, `WSGM.LogonService.exe --install`, the USB/IP driver if selected, then WSGM in its previous mode.
 
-Two settings genuinely need a decision rather than a default: whether WSGM may place its controller-block file in Steam's directory (§4), and whether it may drive Steam's own front end over the CEF bridge (§16). A first-run panel asks about both **before either is applied** — nothing is written until Continue is pressed — and both stay changeable in Settings afterwards. It replaces the older welcome window, and only reappears if a future version adds a setting that likewise cannot be defaulted honestly.
+The event names, their access grant and stale-signal reset are a cross-version contract (`Core/UpdateExitWatcher.cs`); a newer installer must still release an older build. `NeedRestart` is true only when the USB/IP driver task was selected and the driver reported a reboot or nothing at all. Silent setup never reboots.
 
-Upgrading from a shell-registered version migrates automatically: setup restores the snapshotted original `Winlogon\Shell` value, and the next sign-in boots Explorer with the service taking over. Uninstall stops and deletes the service, restores every snapshot, and only then removes files.
+Uninstall signals `Local\WSGM.ExitForUninstall`, which does not stop Steam. `[UninstallRun]`: service `--uninstall`, `--unregister-shell`, `--uninstall-restore` (display scaling, UAC, Steam autostart, lock-on-wake), all before files go.
 
----
+Quick Setup (revision 2) asks the sign-in start and its mode, lists the Steam autostart entries it found and refuses Continue until the takeover is allowed, and carries revision 1's two consents: the Steam Input shim file in Steam's directory and the CEF integration. Nothing is written until Continue. An install mode seeds the answers; the panel still appears.
 
-## 11. Memory behavior
+A device package can land in the protected slot long after a Minimal install. `Core/DevicePrerequisites.cs` checks the machine (package present, integration on, `libviiper.dll` beside WSGM, HidHide answering) and the overlay's Device page shows a banner naming what is missing. It offers Enable Device Integration and nothing else: the USB/IP driver install restarts every USB 3.0 hub and drops the built-in controller, touch and keyboard, so it happens only while setup is on screen.
 
-A resident shell is judged by its Task Manager number while a game runs. WSGM's framework baseline (Avalonia + Skia + GPU buffers + SDL) idles around 150 MB. Avalonia has no supported in-process teardown/re-init, so instead: after boot settles, and a few seconds after each overlay close, WSGM runs an aggressive compacting GC followed by `K32EmptyWorkingSet` (`Core/MemoryTrim.cs`). Device-measured: **166 MB → 1 MB** working set. Trimmed pages soft-fault back on demand; the next overlay open pays a few imperceptible milliseconds. The GC is configured for small-heap behavior (`System.GC.ConserveMemory=9`, no concurrent GC).
+## Recovery: every way out restores everything
 
----
+The user must always be able to get the desktop back, and no crash may leave a machine-level change behind. From the outside in:
 
-## 12. Recovery: every way out restores everything
+- The service watchdog: a dirty exit with no Explorer gets the anchor's five-second grace, then Explorer from the unlinked token.
+- The shell anchor: restores a medium, jobless Explorer on abnormal WSGM loss.
+- Fail-open transitions: Explorer refusing to exit never yields a half game mode.
+- The crash-loop breaker: three shell starts in two minutes disarm the sign-in start.
+- `Panic()` on any unhandled exception in shell mode: restore the shell snapshot, destroy the tray host, delegate to the anchor when one owns recovery (otherwise start Explorer), restore display scales, release the lease.
+- `--restore-shell`: runs before logging and Avalonia, so a corrupt profile cannot block it. Disarms the sign-in start, restores the shell snapshot, starts and verifies Explorer, releases the lease, restores display scales.
+- The Steam Input lease is pipe-backed and dies with the process.
+- A corrupt `config.json` is preserved as `config.bad.json`; it holds the snapshots recovery depends on.
 
-The failure philosophy: **the user must always be able to get their desktop back**, and no WSGM crash may leave a machine-level change behind. The layers, from outermost in:
-
-- **The service watchdog** (§1): WSGM died dirty and no Explorer exists → Explorer is started. This works even when WSGM never got far enough to defend itself.
-- **Fail-open transitions** (§2): Explorer refusing to exit never yields a half game mode.
-- **The crash-loop breaker** (§1): repeated boot failures disarm the game-mode boot itself.
-- **`Panic()`** (any unhandled exception in shell mode): tears down the tray host, starts Explorer if absent, restores display scale, releases the lease.
-- **`--restore-shell`** is the bulletproof manual escape: it runs before logging and before any UI framework init (a corrupt profile must not block it), disables the game-mode boot, restores a legacy shell registration if one exists, starts Explorer, and restores saved display scales.
-- The Steam Input lease needs no cleanup path at all — it's pipe-backed and dies with the process (§4).
-- Corrupt `config.json` is preserved as `config.bad.json` rather than silently overwritten — it contains the snapshots recovery depends on.
-
-And underpinning all of it: **the log file is the test harness.** Real testing happens on a device the developer doesn't have physical access to, via pasted `%LOCALAPPDATA%\WSGM\wsgm.log` (and `%ProgramData%\WSGM\wsgm-service.log`) files. Every decision path logs a distinctive line (`Requesting orderly Explorer exit (pid …)`, `Steam Input lease acquired/released`, `Explorer readiness: … settling …`, `Memory trimmed (...): X -> Y MB`, `Tray host created (… WM_COPYDATA filter …)`, …) — if a behavior can't be diagnosed from a pasted log, it can't be maintained.
+Underneath all of it, the log file is the harness. Real testing happens via pasted `wsgm.log` and `wsgm-service.log`. Every decision path logs a distinctive line, poll loops go through `Log.Change` so a steady state does not drown the file, and `Warn` means behaviour changed, not "something did not happen". If a behaviour cannot be diagnosed from a pasted log, it cannot be maintained.
 
 ### A note on the runtime
 
-WSGM ships as a **NativeAOT** single executable (plus native sibling DLLs): no .NET install required, fast cold start, small footprint. That choice constrains everything else — P/Invoke via `LibraryImport` with blittable types only, **no COM interop** (hence the native volume helper), no reflection-dependent packages, and SDL3 bindings chosen specifically for being plain DllImport. The logon service is a second, tiny NativeAOT exe built on the raw SCM API for the same reason.
+WSGM 2.0 is a self-contained CoreCLR application on .NET 10, not NativeAOT. The runtime ships beside the exe, so no .NET install is needed. COM interop and WinRT projections now work in-process: volume goes through Core Audio in `external/windows-device-control`, radios use `Windows.Devices.Radios` and `Windows.Devices.Bluetooth` directly, and plugins load dynamically against the shared SDK. The native helpers `WSGM.VolumeControl.dll`, `WSGM.Radio.dll` and `WSGM.RadioProbe.exe` are gone; the installer deletes them on update. What remains native is the Steam Input lease payload and VIIPER. Memory is covered under Memory behavior.
 
 ---
 
-## 13. Radio control: Wi-Fi and Bluetooth without a package manifest
+## The Steam Input Lease
 
-The taskbar's Wi-Fi and Bluetooth buttons open real control panels (`Overlay/RadioWindow.axaml.cs`, `Shell/RadioManager.cs`). Getting there meant threading a needle: **each radio task has exactly one API that works from an unpackaged Win32 shell, and it's a different one each time.**
+When Steam Input's desktop profile activates, Steam takes the controller from every API on the system, in every process, the moment a non-game window has focus.
 
-- **Radio power** (on/off) is WinRT-only: `Windows.Devices.Radios` is _the_ documented way to turn a radio itself off, as opposed to disabling the network adapter — and it works unpackaged (Chromium drives Bluetooth exactly this way). Two catches: enumeration returns radios only when the process architecture matches the OS (WSGM must never build AnyCPU), and `SetStateAsync` is gated by the "Allow apps to control device radios" privacy setting — reading state never is.
-- **Wi-Fi scanning/joining** is Win32-only: WinRT's `WiFiAdapter.RequestAccessAsync` is documented to always return `DeniedBySystem` without a `wiFiControl` package capability, and an unpackaged shell has no manifest to declare it in. So the Wi-Fi side sits on flat `wlanapi` — the API `netsh wlan` itself uses.
-- **Bluetooth discovery/pairing** is WinRT-only, and not by preference: the Win32 Bluetooth API doesn't find LE devices at all, and the venerable 32feet.NET fails three ways (its `PowerOff` doesn't power anything off, its WinRT path needs a `CoreWindow` that doesn't exist under Avalonia, and its confirm handler auto-accepts pairings without asking).
+The things that do not work have not changed. Reading the APIs directly returns the profile's output, HidHide hides the pad from Steam too, and `steam://forceinputappid/480` (shipped in 1.x) could leave Big Picture deaf, survived WSGM crashes and only emitted a plain Xbox pad.
 
-The NativeAOT shell keeps COM/WinRT interop disabled (§12), so all of this lives in a **native Rust helper** (`native/Radio/` → `WSGM.Radio.dll`) behind a flat C ABI — the `windows` crate, not `windows-sys`, because only the former has WinRT support. The managed side is pure `LibraryImport` with hand-decoded records from documented byte offsets, which keeps the AOT publish free of marshalling and makes the layouts unit-testable from synthetic buffers.
+What ships is the Steam Input Lease (`native/SteamInput`, Rust with a C ABI, now version 4). While a lease is held, a gate inside `steam.exe` denies HID and XInput access in that one process. SDL in WSGM reads the pad directly and Steam's layout is untouched.
 
-### The pairing bug that survives a process restart
+### Getting the gate into Steam
 
-The single nastiest device-verified finding in the codebase: **completing a Bluetooth pairing deferral from an STA thread returns S_OK and hangs the Windows Device Association Service system-wide.** The ceremony never finishes, and every later pairing attempt for that device fails with `OperationAlreadyInProgress` — _surviving WSGM restarts and radio toggles, until reboot_. (Chromium's `bluetooth_pairing_winrt.cc` documents the same quirk.) Avalonia's UI thread is an STA, so the helper answers every ceremony on its own MTA worker thread, and a timed-out pairing **cancels the OS-side operation** rather than abandoning it — an abandoned `PairAsync` keeps running inside the service, where it outlives the process that started it.
+The gate is a search-order proxy DLL that Steam loads itself. `Core/SteamInputShim.cs` copies `steam_input_gate.dll` into Steam's directory as `XInput1_4.dll`, or `dinput8.dll` when that name is taken, and Steam maps it on its next cold start. WSGM never writes into a running process: `allow_injection` defaults to false and `Core/SteamInputBlocker.cs` sets it explicitly. Verified on the live client: Steam does not harden its search order, and nothing in its directory statically imports XInput or DirectInput.
 
-More pairing rules encoded the hard way: the offered ceremony set is `ConfirmOnly | ProvidePin | ConfirmPinMatch` — deliberately _not_ `DisplayPin` together with `ProvidePin`, because Windows then picks DisplayPin and the pairing fails (a retry offers DisplayPin alone for the keyboards that need it). Rejection is expressed by completing the deferral _without_ accepting; there is no explicit Reject. And discovery keeps running through the whole ceremony on purpose, the way the Windows applet does it — stopping the watcher before `PairAsync` made every attempt fail instantly.
+Three deployer rules are load-bearing. Ownership is proven by finding the `WsgmSteamInputGateProxy` export in the file's own bytes, because ValvePlug and Special K claim the same names. Disabling parks the file as `.dlld`, since a rename succeeds while Steam has the DLL mapped and a replace does not. Inside the gate, the real module is resolved by its full System32 path, because a bare-name load would return the gate's own image.
 
-### Enumeration is expensive; watchers are not
+### Doing nothing at load
 
-`GetRadiosAsync` walks every radio driver on the machine and costs _seconds_ on some hardware — repeating it per status tick made the panel take ten seconds to show anything. The radio _objects_ are cached for 30 s (only the lookup — cached objects keep answering `State()` after a second adapter appears, so trusting them forever loses the new radio), and state aggregates across **all** radios of a kind with On > Off > Disabled precedence — a handheld with built-in Bluetooth plus a USB adapter has two, and picking one made the tile flip between polls. Device _discovery_ is push, not poll: the blocking Bluetooth enumeration takes ~30 s to first result, a `DeviceWatcher` reports the first device in about 10 ms. One AQS subtlety with teeth: the filters query `System.Devices.Aep.*` properties, which only exist on association endpoints — the plain `FindAllAsync` overload searches device _interfaces_ and silently returns nothing.
+MinHook's `MH_ApplyQueued` suspends every thread in the process. Doing that while the proxy was mapped during Steam's own startup hung Steam on the first cold boot after an install (Claw, 2026-08-19). Hook installation therefore waits for the first lease.
 
-### Joining a Wi-Fi network is a minefield
+The second hang was a livelock. The gate's self-identity guard fails closed while its own module handle is unknown, and that handle was recorded on a worker thread that could not run until the loader lock was released. In that window every XInput call reloaded the real DLL and cached nothing, while SDL probed four controller slots and retried. The fix was one line: record the handle in `DllMain` from the `HINSTANCE` the loader already passed. Ten consecutive clean boots followed (Claw, 2026-08-20). Every proxy export now also starts blocked until the worker has cached the forwarding table.
 
-`wlanapi` will happily install a profile that can never connect, so the connect path is defensive at every step: profiles are authored per what the AP _advertises_, not preference-ordered (a WPA2/AES profile authored for a WPA/TKIP network installs cleanly and never connects); profile names are de-conflicted by reading each existing profile's XML (Windows silently creates "⟨SSID⟩ 2" on a name clash, and a connect keyed on the SSID then matches nothing); profiles are written **all-user** (`dwFlags = 0`), because a user-scope profile fails `WlanConnect` with `PmVerifyProfileAccess` and is invisible to the normal Windows network list; the connect-verdict watcher is armed _before_ `WlanConnect`, whose return only means the request was accepted; and rollback only ever deletes profiles this call authored — the user's stored credentials are not ours to delete. Networks are identified by raw SSID bytes (the text form is lossy), and an ambiguous match refuses rather than handing the typed password to an access point the user never selected. On Windows 11 24H2+, a denied Wi-Fi scan (`ERROR_ACCESS_DENIED`) means the **location-consent gate**, and the panel says so — it is not a permissions problem elevation can solve. The consent store under `CapabilityAccessManager` is read as a diagnostic only, never as a predicate: a test machine read `radios = Deny` while `RequestAccessAsync` still returned `Allowed`.
+A later hang was traced and the proxy was cleared: it finished in 2 ms, identical to a good boot. That one was CEF touching Steam's front end before a Big Picture window existed (`docs/steam-cef-system.md`).
 
-Because the only test device is reachable through pasted logs, the system ships **two probes**: `WSGM.RadioProbe.exe` (Rust, read-only by default — the pairing probe _declines_ every ceremony question, proving the prompt path works without changing the machine) and `--radio-probe` in WSGM itself, which tests the one thing the Rust probe can't: whether the managed binding and its NativeAOT callbacks survive the AOT publish, elevated, in a session with no Explorer.
+### The rules
 
----
+`Core/SteamInputBlocker.cs` keeps four rules. The lease is scoped to a focused WSGM surface, acquired before the overlay or Settings opens and released after the last one closes. It is an open named-pipe connection, so a WSGM crash releases it. A normal release asks Steam to rediscover its controllers. Failures fail open: no resident payload means the surface opens unblocked.
 
-## 14. Audio: endpoints, the OSD, and an 80-millisecond blob
+The per-game sibling remains. `WSGM.Launch.exe --input-lease -- %command%` holds a lease for as long as a game's process tree lives; `--input-lease-inject` is the only shipped route that injects. The wrapper also strips Steam's inherited `SDL_GAMECONTROLLER_IGNORE_DEVICES` from the child, which otherwise hid the direct controller from the game's own SDL (Eden, 2026-09-08).
 
-§7 covers _why_ WSGM handles the volume keys in game mode (no Explorer, no shell handler). The audio system around that grew into its own surface (`Shell/AudioManager.cs`, `Overlay/AudioWindow.axaml.cs`, `native/VolumeControl/` → `WSGM.VolumeControl.dll`):
+### Temporary Steam controller ownership
 
-- The native helper owns every Core Audio COM call (`IMMDeviceEnumerator`, `IAudioEndpointVolume`) — and, for **switching the default output/input device**, a hand-declared `IPolicyConfig` vtable: the undocumented-but-stable shell-facing interface the Windows sound UI itself uses. A switch sets all three roles (console, multimedia, communications) in order. The ABI is guarded by a `static_assert` on the record size so a mismatched DLL fails the build, not the user.
-- Volume steps use the endpoint's own step table (`VolumeStepUp/Down`), not a hardcoded percentage.
-- The manager polls volume every second but **enumerates endpoints only every fifth tick** — volume is cheap, enumeration is not — and reconciles rows in place so a periodic refresh cannot destroy an open combo box under the gamepad cursor. Revision tokens make sure a stale snapshot can never overwrite a slider the user just moved, and a coalescing single worker means a dragged slider never queues N native calls.
-- The **feedback cue** is an 80 ms synthesized two-tone "blob" (winmm `waveOut`, faded at both ends so repeated ticks never click) — deliberately not a wav asset and deliberately _non-blocking_: if the prewarmed stream isn't ready, the cue is dropped and the volume command stays instant. A `WAVE_MAPPER` stream stays glued to the endpoint it opened against, so the stream is rebuilt whenever the default endpoint changes — including changes made _outside_ WSGM, which the enumeration tick detects.
+2.0 adds the opposite operation. An OEM button assigned to Steam's Quick Access or Overlay, and the on-screen keyboard in Game Mode, need Steam to see the pad for a moment while WSGM owns it. The gate gained a pass-through claim that overrides block leases without consuming them.
 
----
+The order matters. WSGM neutralizes its virtual target, verifies the plugin released the physical pad, removes its own HidHide entries, then grants Steam access and invokes Steam's native button handler on the exact observed window and CEF generation. One registered game overlay wins over the main window; two are refused. Restoration takes a temporary block claim, reacquires the physical pad, restores HidHide, then drops the claim. Surface observations govern it; unknown state never expires into assumed closure. A confirmed Steam exit permits restoration without a reply from the dead pipe. Main-window replay has live CEF evidence; end-to-end hardware verification is deferred to field review.
 
-## 15. Safe Eject: two kinds of removable, two very different ejects
+Tools > Controller ownership exposes the same path by hand: Release to Steam and Reacquire for WSGM. A manual release stays in force until an explicit reacquire. A failed transition offers a recovery request, never an automatic retry.
 
-Explorer's "Safely Remove Hardware" tray icon does not exist in game mode — and WSGM's whole reason to exist is card switchers pulling game libraries. `Shell/RemovableDriveManager.cs` + `Interop/NativeStorage.cs` (cfgmgr32/kernel32 only — no COM, no WMI, NativeAOT-legal; devnode discovery via the cfgmgr32 interface list rather than SetupAPI's variable-size detail structs, decoded by span readers that are unit-testable from synthetic buffers).
+### Owner claims
 
-The load-bearing distinction is **what kind of removable something is**, read from `IOCTL_STORAGE_GET_HOTPLUG_INFO`:
+Several surfaces can need the one process-wide lease at once, so each registers a named owner claim in `SteamInputBlocker`, and the lease is released when the last owner lets go. `AcquireFor` registers the owner before the native acquire, so every close path must call `ReleaseFor` even when Steam was unavailable. In the overlay-to-Settings handoff, Settings registers first and the overlay's deferred close removes its own name. Abandoning either name leaves the controller blocked after the surface is gone (device-observed, 2026-08-15); releasing during the overlay's 150 ms deferred close drops and re-revokes the controller (device-observed, 2026-08-12).
 
-- **Hot-pluggable device** (USB stick, USB HDD/SSD) → PnP device eject: `CM_Request_Device_EjectW`, aimed by walking up to four devnode ancestors for one with `CM_DEVCAP_REMOVABLE` — for USB storage that is the USB device _above_ the USBSTOR disk, and ejecting the disk node itself commonly fails. One row per **device**, because the eject takes every partition at once and per-partition rows would invite a doomed second try.
-- **Removable media in a non-removable device** (microSD in a built-in reader) → media-level sequence: `FSCTL_LOCK_VOLUME` → `FSCTL_DISMOUNT_VOLUME` → eject-media, one row per **volume** (a multi-slot reader ejects each card on its own). The lock _is_ the open-files check. The final motorized-eject IOCTL is best-effort — most readers have none — the lock and dismount are what makes the card safe to pull. **A device-level eject here would disable the reader itself until reboot** — this is why the classification exists.
+### Measured cost
 
-Vetoes are first-class: three retries at 500 ms clear transient holders (the indexer, Defender), and a persistent veto is _named_ — the vetoing module or service goes straight into the row's message. Device-verified while building the card systems: **Steam holds no idle handles on library volumes** — eject vetoes appear only during an active download or install, so "a running game or an active Steam download may have files open" is the honest generic message. One self-inflicted veto had to be designed away: WSGM's own card watcher holds directory handles on the cards (§19), and `FSCTL_LOCK_VOLUME` fails while _any_ other handle is open — the watcher stands down before every eject and every format.
+Verified with `steam-input-lease.exe` and a real Steam Controller (dev box, 2026-08-12): acquire took the pad from Steam, and Steam rediscovered it within 700 ms of release. A warm acquire plus release costs 41 to 42 ms, one pipe reply 12 to 16 ms; the injection-era cold path cost 492 ms.
 
-Idle cost is controlled by a **2-second signature poll**: a cheap fingerprint (letter + drive type + readiness per drive) decides whether the expensive enumeration — which opens device handles — runs at all. The fingerprint catches arrivals, removals, _and_ a card slipped into an already-present reader slot (same letter, readiness flips). System-disk exclusion is belt and braces: an internal disk already fails the hotplug classification, but a **USB-attached boot drive would not** — so whatever Windows and WSGM run from is resolved to disk numbers and excluded before classification, and the Format flow (§17) reuses the same exclusion.
 
 ---
 
-## 16. The Steam CEF bridge: driving the client through its own front end
+## The quick access sheet
 
-Everything in §17–§21 rides on one discovery: **Steam's UI is Chromium, and Chromium has a devtools protocol.** When `<SteamDir>\.cef-enable-remote-debugging` exists (an empty marker file; WSGM writes it before cold-starting Steam), the client opens a CDP endpoint on `127.0.0.1:8080`. `Runtime.evaluate` against the right target lets WSGM call **Steam's own client API** — `SteamClient.InstallFolder.*`, `SteamClient.Apps.*`, `collectionStore`, `appStore` — so every mutation below is something Steam does to itself, on its own thread, with its own locking. That is the version-proof alternative to the two things that do _not_ work (§17).
+The 1.x side panel and bottom taskbar are gone. WSGM 2.0 has one surface, `Overlay/OverlayWindow`, docked to the top of the display. It covers 81% of the screen height and leaves the game visible below. That strip is outside the window rectangle, so the raw-input tap-outside rule dismisses the sheet with no extra code.
 
-Mechanics that took real debugging (`Core/SteamCef.cs`):
+The header carries the wordmark, an eyebrow naming the active destination, and the status pills: tray icons, eject, audio, Wi-Fi, Bluetooth, battery and clock, bound to a per-open `Shell/SystemStatus`. Below it a `TabStrip` selects one of five always-alive roots: Quick access, Steam, Device, Tools and Power. Roots are toggled by visibility, never rebuilt, because a rebuild destroys the button under the gamepad cursor.
 
-- **Two very different targets.** `SharedJSContext` is Steam's headless brain — the stores live there, but it has an **empty DOM**. The visible Big Picture window is where the DOM (and anything the user can see) lives. Injecting UI into `SharedJSContext` silently does nothing; asking the visible window for `collectionStore` throws. Every call in WSGM is explicit about which side it needs. The visible window is matched by _shape_, not title — a `page`-type target whose URL carries the window `createflags` but neither `openerid` (submenus) nor `browserviewpopup` (QuickAccess/toasts) — because the title is localized ("Big-Picture-Modus" on a German system).
-- **The port is a trust boundary.** Before connecting, WSGM verifies the listener on port 8080 actually belongs to a `steam`/`steamwebhelper` process — reading the TCP table via `GetExtendedTcpTable` (`Interop/NativeTcp.cs`), preferring a loopback listener over a wildcard one so a local squatter can't sit in front of Steam's own socket. The first implementation parsed `netstat` output and matched the literal `LISTENING` — which **never matches on a localized Windows** (German prints `ABHÖREN`) and silently killed the whole integration. The binary table has no locale. The debugger URL Steam returns is validated too: `ws:`/`wss:`, loopback host, same port.
-- **Values are JSON-encoded into the JS, always.** A raw Windows path interpolated into an expression loses its backslashes and Steam rejects it as `NotWritableFolder`; a game title containing a quote would end the string literal early. `SteamCef.JsString` wraps `JsonEncodedText` and every call site uses it (device-verified the hard way).
-- **Three failure states, kept distinct**: the port is unreachable (Steam closed / flag missing), the evaluation threw inside Steam, or the call succeeded with a result. Collapsing the first two produces "Steam isn't reachable" messages for what is actually a script bug — the result type (`CefEvalResult`) carries reachability separately from the value.
-- **Concurrent CDP clients are fine** (device-verified): CSSLoader-Desktop can stay attached while WSGM works. Everything WSGM leaves inside Steam's pages is namespaced under `window.__wsgm`, and nothing is ever appended to `document.head` (CSSLoader's territory) — coexistence by construction.
+Every root except Quick access is a menu of category tiles, not the controls themselves. Steam: Library, Per-game launch fixes. Tools: System, Performance, Storage, Display, Plugins, Controller ownership. Power: Wake, Idle timeouts, Power, Session (a root until 2026-09-11; four buttons never justified one). Device leads with the plugin's declared sections, then shared Power, RGB, Controller and Info pages. A new control belongs on the category page that names its group, never on a root.
+
+Quick access is the home root and the Back target of every other. It holds pinned rows (`AppConfig.QuickAccessPins`; X, touch-hold or right-click toggles a pin) and plugin widgets. Pins are live mirrors of the source row and press through to its Click handler, so a row that rewrites its own title keeps working when pinned.
+
+LB/RB cycle the roots with wrap, as two optional callbacks on `Input/GamepadNavigation.cs`. The sheet reopens on its last destination, and a switch lands focus on the new root's first row.
+
+### Focus
+
+The sheet takes focus deliberately, Game Bar style: the game stops receiving input while it is open. That is only possible because of the Steam Input Lease, which keeps the pad readable while a non-game window has focus.
+
+On close, the sheet refocuses the window that was foreground when it opened (`_restoreFocusTo` in `OverlayController`), because an exclusive-fullscreen game sits minimized after losing focus. That fires only in game mode and only when no overlay action redirected focus; Next-app cycling, an Open apps chip and a tray icon all set `_suppressFocusRestore`, since the chosen app must stay foreground. A close cancelled by a re-show inside the 150 ms deferral clears both fields; a latched suppression would disable refocus for the rest of the sheet's life.
+
+### Ghost clicks
+
+Root-caused in Avalonia's source: Avalonia never marks touch raw events handled, so `WM_POINTER` reaches `DefWindowProc`, which synthesizes a mouse click delivered after the tap. If the tap closed the sheet, the click lands in the game. Two defenses, both required: `OverlayWindow`'s WndProc hook eats mouse messages tagged `MI_WP_SIGNATURE`, and `OverlayController.CloseOverlay` defers the real `Close()` by 150 ms so the window still exists to eat it.
+
+The swallowed click still carries `WM_MOUSEACTIVATE`, which on the reference device (2026-09-01) re-activated the sheet over a status panel the tap had just opened, since two topmost windows order by activation. While a panel is open the sheet now answers `MA_NOACTIVATE`. Window ownership was disproven: Avalonia re-points every `ShowInTaskbar=false` window's owner at its hidden helper on `Show()`.
+
+### DPI and accent
+
+Game mode forces 100% scaling, so the sheet upscales itself to the desktop scale recorded in the pre-game-mode snapshot (`Core/DisplayScale.GetUiScalePercent`). Device-learned: the docked panels read their own HWND's DPI, not Avalonia's screens cache, which only refreshes while an Avalonia window is alive to receive the display-change message.
+
+The accent (`Themes/AccentPalette.cs`) sets FluentAvalonia's `CustomAccentColor` and shadows WSGM's `Hc*` tokens so every `DynamicResource` consumer re-resolves live. It is forced opaque. The foreground over it is chosen by WCAG contrast, which reduces to a relative-luminance threshold of 0.1791: black above, white below, so pale accents stay readable.
+
+### Settings, sub-views and text entry
+
+Settings uses the same idiom: always-alive pages behind a bumper-cyclable tab strip. The pages under `Settings/Pages` are System, Steam, Integration, Device setup, Startup, Quick access, Display, Appearance and, last because its content belongs to the installed plugin, Plugin settings.
+
+Nested sheet pages are hosted in place over `Overlay/OverlaySubView.cs`, never as a Popup or Flyout, which `GamepadNavigation` cannot reach. Each page names its parent, so one Back press moves one level. A `BackButton` in the fixed header does what B does, because a long Device section pushes any in-page control off the bottom.
+
+Text entry is a press-to-edit row, never a bare `TextBox`: `GamepadNavigation` skips TextBoxes so the Windows touch keyboard cannot pop mid-navigation, so focus never lands on one. Pressing the row opens `Overlay/KeyboardWindow` as a peer window over the sheet's lower edge. D-pad Down off the sheet's last row crosses into it; Up off its top row crosses back. Its bounds count as inside for tap-outside, so the first key tap does not dismiss everything under the finger.
+
+Tools → Controller ownership offers Release to Steam and Reacquire, plus an On-Screen Keyboard action that dismisses the sheet and invokes Steam's keyboard in Game Mode or the Windows touch keyboard in Desktop Mode. A focused `CurveEditor` consumes directions before window navigation, with identical semantics on the Steam and SDL paths so whichever duplicate arrives first cannot change the result.
+
+## Open apps and the tray host
+
+The former taskbar's tile strip is a chip row along the sheet's bottom (`Overlay/AppSwitcherViewModel.cs`), scrolling once chips no longer fit. It is reconciled in place every second; Y cycles to the next window, X on a tray pill opens its context menu. The process and `EnumWindows` snapshot runs off the UI thread so it cannot compete with the 16 ms gamepad poll.
+
+Tray icons render as pills in the header. Their count is not WSGM's to control, so the tray alone is budgeted (`OverlayWindow.ComputeTrayMaxWidth`) and scrolls inside that width; everything after it is fixed-size and always visible.
+
+Two pieces make a tray work without Explorer, both in `Shell/TrayHost.cs`. WSGM registers a window class literally named `Shell_TrayWnd` (plus the `TrayNotifyWnd` child), because `Shell_NotifyIcon` finds the tray by that name and delivers `WM_COPYDATA`; the host parses the wire format (`Core/TrayProtocol.cs`) and broadcasts `TaskbarCreated` so apps re-register. And the UIPI gate: WSGM runs elevated, and an unelevated app's `WM_COPYDATA` is silently dropped unless `ChangeWindowMessageFilterEx(WM_COPYDATA, MSGFLT_ALLOW)` is applied; no shipped replacement shell runs elevated, so this took its own device round to find. Icon callbacks are relayed only when the app's callback message lies in `WM_USER..0xFFFF`, the application-defined range.
+
+Hard rule: the host never coexists with Explorer's taskbar, because two `Shell_TrayWnd` windows fight over `FindWindow`. `TrayHost.Create` refuses while Explorer is in the session; the host is destroyed before Explorer starts and recreated only after Explorer has verifiably exited.
+
+`Shell/SystemStatus.cs` feeds the pills from a 1 s timer; the battery pill hides when `GetSystemPowerStatus` reports no system battery or its unknown markers, so a desktop shows no battery rather than a wrong one.
+
+## Touch, controller and hardware keys
+
+Edge swipes and tap-outside are raw input observation only. `Overlay/TouchSwipeMonitor.cs` registers the HID digitizer with `RIDEV_INPUTSINK`, which delivers without focus, and parses contacts with `HidP_*`; nothing is consumed. The only low-level hook in the codebase is `Input/KeyRecorder.cs`, alive only during shortcut recording. Tap-outside hit-tests contacts against the sheet rectangle rather than dismissing on deactivate, because Next-app cycling deactivates the sheet while it must stay open.
+
+Four edges are configurable: top opens the sheet; bottom is off by default and can open Open apps; left sends Ctrl+1 (Steam menu) and right Ctrl+2 (Quick Access Menu), including over a game. On the desktop Explorer owns the bottom edge; a sheet fallback there read as a regression (device-reported).
+
+`Input/SdlGamepads.cs` is the process-wide SDL3 owner with one event pump; two `GamepadService` instances exist while Settings is open, and per-instance pumps would steal each other's hotplug events. A 16 ms UI-thread poll produces edge-triggered `ButtonPressed` with directional auto-repeat and full-state `StateChanged` for chords, which are per physical pad with an optional hold. `GamepadNavigation` moves focus through tab order and mirrors arrow keys with a 250 ms dedupe.
+
+A visible WSGM surface holds a named capture claim that neutralizes the virtual controller target; the last close resumes game forwarding only after every control the UI used is released. Navigation switches from SDL to the managed canonical path after its first complete sample, keeping SDL as fallback.
+
+Explorer handles physical volume buttons on the desktop. In game mode `Shell/VolumeButtonService.cs` registers a shell-hook window and applies `HSHELL_APPCOMMAND` volume commands; it deregisters before Explorer starts, so there is never a double step. The change is always applied. The OSD is topmost, non-activating and click-through, shown for two seconds, and suppressed only by a confirmed `QUNS_RUNNING_D3D_FULL_SCREEN` from `SHQueryUserNotificationState` (`Shell/VolumeOsdVisibility.cs`). `QUNS_BUSY` must not suppress it: Big Picture and borderless fullscreen report it.
+
+## Radios, audio and Safe Eject
+
+All three are panels docked below the header. The Windows mechanisms moved into `external/windows-device-control`, a managed library; WSGM is self-contained CoreCLR now and the 1.x native helper DLLs are gone. Radios are covered elsewhere on this page.
+
+`Shell/AudioManager.cs` owns default render and capture endpoint state over the library's `CoreAudio`. Switching the default device still goes through a hand-declared `IPolicyConfig`, the undocumented interface the Windows sound UI uses, now in `external/windows-device-control/src/WindowsDeviceControl/CoreAudio.cs`. The manager polls volume every second and enumerates endpoints every fifth tick; revision tokens keep a stale snapshot from overwriting a slider the user just moved. A default-output change made outside WSGM reopens the feedback stream, because a `waveOut` stream stays glued to the endpoint it opened against.
+
+Safe Eject (`Shell/RemovableDriveManager.cs`, `Interop/NativeStorage.cs`, cfgmgr32 and kernel32 only) exists because Explorer's "Safely Remove Hardware" does not, and card switchers pull game libraries. The classification comes from `IOCTL_STORAGE_GET_HOTPLUG_INFO`:
+
+- A hot-pluggable device (USB stick or drive) gets a PnP eject via `CM_Request_Device_EjectW`, aimed at the first ancestor with `CM_DEVCAP_REMOVABLE`. For USB storage that is the USB device above the USBSTOR disk; ejecting the disk node itself commonly fails. One row per device, because the eject takes every partition.
+- Removable media in a non-removable device (microSD in a built-in reader) gets `FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`, then a best-effort eject-media IOCTL, one row per volume. The lock is the open-files check. A device-level eject here would disable the reader until reboot, which is why the classification exists.
+
+Vetoes are retried three times at 500 ms for transient holders (indexer, Defender); a persistent veto is named in the row. Device-verified: Steam holds no idle handles on library volumes, so vetoes appear only during an active download or install. WSGM's own card watcher would veto itself and stands down before every eject and format. A 2 s signature poll (letter, type, readiness) decides whether the expensive enumeration runs at all and catches a card slipped into an already-present slot. The disks Windows and WSGM run from are excluded by disk number before classification, because a USB-attached boot drive would pass the hotplug test.
+
+## Performance through RTSS
+
+RTSS is an optional external application. WSGM does not download, install, redistribute, repair or remove it, and ships none of its SDK, headers, DLLs or licence text. Using the profile API of the user's own installation is the boundary.
+
+`Core/RtssDiscovery.cs` accepts exactly one machine-wide RTSS 7.3-or-newer registration whose publisher, protected Program Files location, `RTSS.exe` identity, required profile-API exports and running process path all agree. It reads the export table as data rather than loading the DLL; a process merely named `RTSS` is never enough. `RtssNativeAdapter` loads only that signed, architecture-matched `RTSSHooks.dll` by absolute path (reference: 7.3.7, Claw, 2026-08-28).
+
+One session-owned `Core/PerformanceService.cs` feeds both the sheet and the native Steam QAM. RTSS is independent of Device Integration, and its absence disables only the performance controls.
+
+`RunningApplicationMonitor` is the only detector. A Steam AppID wins when exactly one game runs; more than one is ambiguous and uses global policy. A bare foreground name is never enough: `WindowsTerminal.exe` once became HITMAN 3's frame-limit target for a whole run (Claw, 2026-09-02). Two proofs pair a process with an AppID: it runs inside Steam's `strInstallFolder`, or RTSS lists it as rendering in `RTSSSharedMemoryV2`, matched on process id. The second exists because Skyrim SE through Mod Organizer reports an empty install folder (Claw, 2026-09-04). Per-application profiles are written only on opt-in or when RTSS already has one, because writing on every transition sprayed profiles onto every executable that took focus.
+
+Every poll compares verified readback against what WSGM asked for (`PerformanceService.DriftNeedsRepair`) and re-applies once per disagreement. A second consecutive disagreement is reported and left alone: another writer owns the profile. Outcomes name their origin (`overlay`, `native-qam`, `drift-repair`), because an unattributed 12 FPS cap once cost an evening.
+
+The frame limit is a slider ranged by `Core/FrameLimitPairing.cs`: 30 FPS up to the highest rate the display accepted, capped at 280 so it stays crossable on a thumbstick, with values under the floor treated as Off. The sheet and the QAM row share those bookends; when they did not, a stray thumbstick set a 12 FPS cap the QAM row could not represent, and the row deleted itself (Claw, 2026-09-03).
+
+The OSD control offers Steam's five notches: levels 1 to 3 are fixed presets in `Core/RtssOsd.cs`, 4 is the custom layout from Settings → Integration, 0 renders nothing. Text goes into one claimed RTSS OSD slot (offsets verified against RTSS 2.21 on the Claw). Every nonzero apply sets `EnableOSD=1`; level 0 never writes `EnableOSD=0`, because a build that did turned off every overlay on the device (Claw, 2026-09-01).
+
+`Core/AutoTdp.cs` is a pure controller: a window is a miss above 1.05x its deadline and headroom at or below 0.92x; three misses raise one step, eight comfortable windows probe one down; a probe that misses restores the previous limit and records it as that context's floor, which is what stops oscillation. The deadline comes only from a verified, active RTSS frame limit; without one the controls read `Requires frame-rate limit.` A manual power change pauses control until AutoTDP is toggled. `Core/RtssFrametimeReader.cs` reads the shared-memory application table (layout confirmed against RTSS 2.21, 2026-08-29); a read from a rendering game is still attended.
+
+## Display
+
+`AppConfig.GameModeLaunch` has two kinds, not the four modes of 1.x. Default is the scaling posture in `Core/DisplayScale.cs`: capture every display's scaling, drop to 100% so DPI-unaware games render 1:1, restore on the way back. Off, DPI-only and automatic all collapse into it: Off left desktop scaling inside Big Picture, and automatic capture could learn an exclusive-fullscreen game's temporary mode as the saved preference.
+
+Custom applies a saved `DisplayLayout` (displays on, primary, position, resolution, refresh, scaling, advanced colour), captured with Snapshot from a desktop the user already arranged. Layouts are keyed by `DisplayTargetIdentity` (device-interface path with EDID fallback), so they survive GDI renumbering and hotplug. `WindowsDeviceControl.DisplayLayouts` validates, captures a rollback set, applies once with readback, and attempts one rollback on a mismatch, never a retry. A failed rollback is reported as unknown, not as a restored desktop.
+
+`GameModeLaunch.KnownDisplays` remembers every display WSGM has seen, which lets a TV behind an HDMI switch be configured while unplugged: the reference desktop's TV exposes no EDID until the switch selects the PC. Choosing a primary normalizes the arrangement so it sits at 0,0. Layouts migrated from the retired per-monitor profiles keep their values but no resolvable identity; Settings marks them as needing confirmation and entry refuses them. HDR uses DisplayConfig advanced-colour packets against the path target; a persisted flag is neither shown nor applied when the target reports no support. The layout a running session owes the desktop lives in `AppConfig.GameModeLaunchRecovery`, separate from the scaling snapshot.
+
+What a panel advertises is not what a driver accepts (Claw 8 AI+ A2VM, 2026-08-30). `EnumDisplaySettings` reports 30/48/60/75/100/120 Hz and `CDS_TEST` accepts all six, but the EDID advertises only 60 and 120; the rest are synthesized inside the panel's adaptive-sync range. Applying 48 Hz moved DWM's refresh to 47.997 while Windows Settings kept showing 120, because the change is made without `CDS_UPDATEREGISTRY`. That is what makes a game-scoped change safe: exit, crash or reboot restore the user's own configuration. `Core/RefreshRatePairingService.cs` prefers the lowest mode at least twice the cap under frame doubling, the lowest exact multiple otherwise, and leaves the rate alone when no multiple exists. Cap-only is the default wherever variable refresh covers the range, since a mode change can hitch an exclusive-fullscreen title.
+
+Variable refresh goes over IGCL, verified unelevated on the same unit and date; the transport belongs to the Claw plugin. Four facts that cost real time: enumerations are two-call; the panel is chosen by which output answers (twelve enumerate, one is real); IGCL's `bool` is one byte; every struct passes its own size, and a mismatch is indistinguishable from "no variable refresh". Driver VSync is a presentation mode, not a toggle: IGCL names the offered modes, but the value lives in the adapter's `Global_AsyncFlipMode` registry value and needs elevation to write (2026-09-10). The GPU memory share is a registry percentage under the adapter's `GMM` key, default 57, effective after restart, and is never journalled because it is the user's choice.
+
+Tools → Display offers driver-validated resolution and refresh pickers (Apply is the only write) and a brightness slider that shares the session's brightness service with Steam QAM, with serialized writes and confirmed readback.
+
+## Power
+
+Windows power schemes live on the sheet's Device → Power page, even with Device Integration off. `Core/PowerSchemes.cs` reads them through the library, keyed by GUID. Choosing stages; Apply calls `PowerSetActiveScheme` once and verifies with `PowerGetActiveScheme`. An unconfirmed write needs Refresh before another attempt, never a retry or rollback.
+
+Device power presets and AC/battery assignments appear when the plugin declares them. The Claw supplies Super Battery, Balanced, Extreme Performance and Full Power, each a PL1/PL2 pair, a Windows power mode and an EC scenario. Both UIs derive the current preset from observed values and show Custom on any mismatch; changing a value inside an applied preset saves the observed profile as Custom for that source, and per-game overrides change only that game. Nothing is retried. The TDP selector offers Unified, where the boost row is read-only and the plugin coordinates both limits, or Advanced with independent edits.
+
+`Core/HybridCores.cs` exposes the Intel P-core/E-core preference beside the energy plan and on Steam's Performance tab; both drive one policy. WSGM writes only the thread scheduling policies Windows names and never chooses a heterogeneous-policy value, because `powercfg /qh` publishes no meaning for it.
+
+`Core/GameplayDisplayHold.cs` holds a DISPLAY request while a game runs, because Windows feeds its idle timer from keyboard and mouse only and a controller-only session looks idle. Measured 2026-09-10 with Big Picture foreground: `powercfg /requests` listed a DISPLAY request from RustDesk and nothing else while the display timeout read 60 s. The hold is scoped to the running application, and is DISPLAY rather than SYSTEM, because stopping standby is the user's decision.
+
+`Shell/ModernStandbyGuard.cs` (off by default, Settings → System → Power) puts the machine back to sleep after an unexplained wake. It changes no power settings; `ModernStandby.WasLastResumeUnattended` is the whole basis, and it refuses on a lit display, any input, inside a settle period, or after three attempts. Anything it cannot read leaves the machine awake. The report under the toggle states whether the machine does S0 idle, the last standby length, and which devices may wake it. It never names what woke it, because Windows exposes no call that says. No drain comparison has been measured.
+
+### Keep-awake
+
+Downloads during real Modern Standby sleep are impossible for a Win32 application; DAM suspends every desktop process. So the feature is "don't fall asleep", SteamOS's Display-Off Downloads model. `Core/WakeLock.cs` holds a system request; the display still times out, Wi-Fi and Steam keep running. Windows limits apply: indefinite on AC, force-terminated about five minutes after the sleep timeout on battery, and the power button always wins. Verified on the Claw, 2026-08-12.
+
+Two independent holds, each its own request so `powercfg /requests` attributes them. The manual toggle cycles Off, Standby lock, Standby+Display lock, acquiring before releasing so there is never a gap. The download hold (`Shell/KeepAwakeService.cs`) polls Steam's download overview over CEF every 30 s. The Windows client's active string is `Downloading`, not the `Updating` Linux documentation describes. Release is debounced over two inactive polls, and an unreachable poll counts as inactive so a dead Steam cannot pin the device awake.
+
+The row's dot uses WakeWatch's colours (green free, yellow standby-blocked, red display-pinned, grey unknown). "What's keeping this awake" (`Overlay/WakeLockHoldersView.cs`) lists every requester, collapsed so thirty Steam requests read as `steam.exe ×30`, and does not hide WSGM's own. It reads `NtPowerInformation(GetPowerRequestList)` on ntdll directly because the documented wrapper rejects the class; it needs elevation, and any structural surprise yields grey, never a false all-clear.
+
+Four idle-timeout rows cycle presets through the library's policy-value API, never `powercfg /q`, whose output is localized. The screen-off rows never go below Steam's Big Picture screensaver timeout (`Shell/DisplayTimeouts.cs`).
+
+### Mute during screen-off downloads
+
+Steam plays a sound for every finished download into a dark room. `Shell/DisplayOffMuteService.cs` (off by default) mutes when the setting is on, this session's display is off, and Steam is actively downloading. Screen-off alone never mutes.
+
+The signal is `RegisterPowerSettingNotification` for `GUID_SESSION_DISPLAY_STATUS`, the one Microsoft documents for interactive applications; `GUID_CONSOLE_DISPLAY_STATE` is for services and `GUID_MONITOR_POWER_ON` is legacy. Dimmed is not off. It does fire when the Claw's screen times out under Modern Standby (2026-08-13). Because no user-mode API reports display power, WSGM registers all three settings plus session unlock, with one asymmetry: only the session setting may report dark (console state would mute the wrong session after a fast user switch), while every source may report the screen coming back. Only state 0 mutes; every other value restores, including any Windows adds later.
+
+Three rules, each a bug that happened: the "we muted this" claim clears only after a confirmed unmute, because clearing it first let one transient endpoint failure strand the mute forever; a failed unmute retries on a 2 s timer that runs only while the claim is outstanding; and that timer watches `GetLastInputInfo` against a mute-time baseline, so keyboard, mouse or touch lifts the mute even without the display-on notification. It does not see gamepads or the power button. Only a mute WSGM applied is undone, the service restores on process exit, and a hard kill can still strand the device muted, which is why the setting defaults off.
+
+## Memory behavior
+
+A resident shell is judged by its Task Manager number while a game runs. WSGM 2.0 is self-contained CoreCLR rather than NativeAOT, but Avalonia still has no supported in-process teardown, so the trim stays: after boot settles and a few seconds after each sheet close, `Core/MemoryTrim.cs` runs an aggressive compacting GC and then `K32EmptyWorkingSet`. Trimmed pages soft-fault back on the next open. The GC is configured for small heaps (`System.GC.ConserveMemory=9`, concurrent GC off). The 1.x figure of 166 MB to 1 MB was measured on the NativeAOT build and is not restated.
 
 ---
 
-## 17. Steam libraries: add, format, and the identity rule
+## The Steam CEF bridge, 2.0 edition
 
-### Adding a library to the _running_ client
+Steam's UI is Chromium. When `<SteamDir>\.cef-enable-remote-debugging` exists at a cold start, the client opens a CDP endpoint on `127.0.0.1:8080`, and `Runtime.evaluate` against the right target lets WSGM call Steam's own client API.
 
-The obvious in-process route — resolving `CApplicationManager::AddLibraryFolder` inside `steamclient64.dll` and calling it from an injected thread — **destroys the library list** (device-verified: it cleared and rebuilt Steam's library array without Steam's lock, dropped two registered drives, and persisted the loss). That approach is abandoned, permanently.
+In 2.0 the reusable half lives in `external/steam-ui-toolkit` (SteamUiToolkit, MIT): transport, patch lifecycle, in-page bridge, ownership primitives and every revived Valve surface. WSGM keeps the data behind them, the policy about which patches are on when, and its own features: library tabs, download sorting, glyph delivery. `Shell/SteamUiSessionHost.cs` owns the bridge, patch manager, modules and runtime.
 
-What ships instead (`Core/SteamCdp.cs`): `SteamClient.InstallFolder.AddInstallFolder(path)` over the CEF bridge. Steam adopts, persists, mounts and scans the folder itself — no restart, no offsets, no risk of tearing its internal state. `DriveAlreadyHasLibrary` comes back as "already present", not an error, because Steam enforces one library per drive. When Steam is _closed_, `Shell/SteamLibraryVdf.cs` splices a registration block into `config\libraryfolders.vdf` instead — **byte-exactly**: UTF-8 without BOM, LF-only line endings even on Windows, one tab per nesting level, two tabs between key and value, field order matching what Steam writes. Existing bytes are never reserialized, only inspected line-wise and spliced; Steam rewrites this file on exit, so the closed-Steam path re-checks `Steam.IsRunning` right before the atomic replace.
+Two targets, still. `SharedJSContext` is the headless brain: stores, webpack modules, React, empty DOM. The visible Big Picture window is where the DOM lives, matched by its creation URL (`about:blank?` with `createflags` and `minwidth`, without `browserviewpopup` or `openerid`), never by its localized title.
 
-### The identity rule: contentid, never path, never letter
+The port is a trust boundary. The toolkit reads the TCP listener table through `GetExtendedTcpTable` and refuses port 8080 unless the owner is `steam` or `steamwebhelper`, loopback rows first so a squatter cannot hide behind Steam's wildcard row. The 1.x `netstat` parser is gone for the reason it failed: `LISTENING` never matched on a German Windows. The `webSocketDebuggerUrl` must be `ws`/`wss` on loopback port 8080. The flag file is never deleted: CSSLoader-Desktop and Millennium depend on it too.
 
-Two facts force the entire design:
+Values are JSON-encoded into JavaScript, always (`SteamCef.JsString`); a raw Windows path loses its backslashes and Steam rejects it as `NotWritableFolder`. Results keep unreachable, Steam threw, and a value apart (`CefEvalResult.Reachable`), so a renamed API is never diagnosed as a closed client.
 
-1. **The card reader keeps one drive letter, always.** Emulator front-ends store absolute ROM and config paths on the card; a format that hands the card a new letter breaks every one of them. WSGM's format flow captures the current letter and tells diskpart `assign letter=<X>` explicitly — and _fails loudly_ if Windows could not give the letter back, rather than quietly leaving the card somewhere else.
-2. **Steam permits several registered libraries at one path** — it keys install folders by folder path and never deduplicates them. Each carries its own `contentid` (the random unsigned 64-bit identity in the card's `libraryfolder.vdf` marker and its config entry). Combined with rule 1, duplicate paths are not an edge case — they are the _normal_ state once two cards have passed through one reader.
+The transport gate is the big 2.0 rule. Two cold boots on the Claw (2026-08-22 and 2026-09-01) never produced a Big Picture window; in both, WSGM had touched CEF seconds before the window existed, and the one boot that succeeded had connected 80 ms after it appeared. A running Steam process and a reachable `SharedJSContext` are not proof the UI may be touched. So `ShellSession` closes the transport whenever game mode has no Big Picture window, and in both modes discovery must find exactly one shaped main window before attaching to anything (`requireMainWindow: true`); a login popup does not count. Every patch, probe and one-shot evaluator shares that choke point. Before a Big Picture request the session host retracts everything and closes the transport under a 5 s budget, because Steam rebuilds its front end against whatever `SteamClient.System.*` says exists. Turning `Cef.Enabled` off retracts first and closes second, since a closed transport fails even WSGM's own removal calls.
 
-   That permissiveness is not a feature to lean on, it is a trap, and it produced one of the more confusing bugs in the project: **a freshly formatted card showed the previous card's games, at the new card's capacity.** Pull a card and its registration stays behind, unmounted, still holding the app list and size it had when it was last seen. `AddInstallFolder` for that same path does not adopt or replace it — it _appends_, leaving two entries at one path. Ejecting never cleared it, because the phantom was never tied to the card in the first place; only restarting Steam did, by rebuilding the list from disk.
+Patches declare what they own, probe read-only, apply, verify, and are removed when they cannot verify; an unverified mutation is never left in the client. A Steam restart is detected by the socket closing and a new browser id advancing every generation. The injected asset (`Core/SteamUiAssets/NativeQamBootstrap.js`) is compiled by `eng/build-steam-assets.mjs` from the toolkit's TypeScript fragments. Its SHA-256 lives in `Core/SteamUiAssetCatalog.cs`, is re-hashed at runtime so a hand edit cannot ship, and travels into the page, because a new WSGM build otherwise kept running the old script until Steam restarted.
 
-   Three measurements shape the fix. `RefreshFolders()` does **not** deduplicate. A second add at a path whose registration is currently mounted is refused with `NotWritableFolder` — not `DriveAlreadyHasLibrary` — even when the folder is plainly writable, so that error means "already registered" here. And a registration stays flagged mounted with zero capacity when its folder is deleted while the volume is still present, which means **mounted does not prove a registration is current**. WSGM therefore purges same-path registrations before adding, removes _every_ match rather than the first, and prefers the mounted entry when relabelling, since a phantom sorts ahead of the live one.
+The Steam Client Beta of 2026-09-09 renumbered the whole webpack registry. Four gates that had named module ids refused on first start, and every Quick Access row refused because the localizer had been chosen by parameter names the new minifier changed. Nothing names a module id or a minified export any more: a module is found by a source fingerprint that matches it alone, an export by its shape. `eng/check-steam-fingerprints.mjs` parses an installed client's bundle without executing it and reports each fingerprint's match count. The registry is never swept: a probe that called every factory once restarted the machine and signed Steam out (2026-08-30).
 
-Therefore every lookup, removal, relabel and dedup is keyed by `contentid`. Where Steam's own live API only accepts a path or folder index (`RemoveInstallFolder`, `SetFolderLabel`), the contentid selects its registered path first, and if more than one registration shares that path the operation **refuses** instead of guessing — the ambiguous case waits for a closed-Steam edit that can select precisely.
+## Reviving Steam's own Quick Access Menu
 
-### Formatting a card or drive (`Shell/SdFormatManager.cs`)
+Valve's performance, audio, Bluetooth and network surfaces ship in the Windows client and are inert only because nothing answers behind them (live client, 2026-08-30). `SystemPerfStore`'s constructor calls `SteamClient.System.Perf?.RegisterForStateChanges`; the namespace does not exist on Windows, the optional chaining no-ops, and every control renders null.
 
-The flow is erase → format → TRIM → register, but most of the code is about what happens _around_ diskpart:
+Decision D16 allows four responses and forbids one. An absent namespace is supplied (`Perf`, `Audio`). An absent RPC response is supplied. A stub with no backend has its methods replaced (`BluetoothManagerService`). A Deck-only store getter is overridden narrowly (`networkManagementAvailable`, literally `return TS.IS_STEAMOS`). The global platform constant is never set: it gives the same Wi-Fi row and changes unrelated client behaviour everywhere. `force_deck_perf_tab`, Valve's persisted gate override, is never touched either; it force-shows rows WSGM cannot back.
 
-- **Target verification is paranoid**: system disks are excluded up front (§15's shared exclusion), the disk is re-opened and its size and bus type compared against what was listed (a swapped card between listing and confirming must not be erased), and hotplug classification must still say removable.
-- **The diskpart script is written with a random file name, ACL-tightened, and executed by an elevated diskpart** — a fixed name in a user-writable directory would be a classic TOCTOU target.
-- **Pre-format cleanup removes the card's existing Steam registration first** — by contentid, live via the bridge or from the vdf when Steam is closed — because erasing the manifests while Steam still holds the registration leaves ghost entries of every installed game. An identity gate above both paths verifies the registration actually points at the card being formatted: a card carrying a _cloned_ marker must not de-register an internal library. If any later step fails, a compensation step re-registers the removed library — but only if the card's marker still exists, i.e. the erase never actually happened.
-- **A fresh format gets a fresh contentid** (random in [1, 2^63)), written to the new marker and the config entry alike, and the old card's tracking record is retired.
-- **TRIM afterwards**: a freshly formatted card is almost entirely free space, and telling the flash controller so measurably restores SD write speed. Best-effort — a reader that does not pass TRIM just logs.
+Filling a store is not enough. The audio store computes `m_bAvailable = null != SteamClient.System.Audio` once, in its constructor, before the namespace existed, so the running store is written directly. Rows behind constants no data reaches (night mode is `IN_GAMESCOPE`) become WSGM-owned controls or nothing.
 
-**The format is three diskpart runs, not one**, and that is device-observed rather than defensive. Cleaning the disk and creating the partition, then _waiting for the new partition's volume to appear_, then formatting and assigning, are separate steps because a single script that runs `format` straight after `create partition` fails with "no volume selected" whenever the volume manager surfaces the volume more slowly than diskpart moves on. A 512 GB card in the Claw's reader lost that race every time while a 256 GB card in the same reader won it — which is exactly the shape of bug that looks like "big cards don't work" until you time it.
+A row calls `request(patchId, command, payload)`; the host authorizes the envelope (schema, allowlisted command, payload under 16 KiB, monotonic sequences, current generations) and the handler reads the payload strictly. State flows the other way: every service raises `StateChanged`, the host coalesces one publication, the bridge replays the latest state to new subscribers. A failed or uncertain command is shown without retry. A perf delta equal to the desired value is dropped as an echo, which ended a 4/0 overlay-level ping-pong.
 
----
+Without a device coordinator, TDP, AutoTDP, device controls and controller target publish unavailable and refuse writes with the reason. A control is hidden by omitting its field. When a row vanishes, look for `state received but rejected by validation`: three frame-limit disappearances (2026-09-02 to 09-04) had that as the only evidence, the last because a `Deferred` progress term was missing from the injected row's vocabulary. A test now reads that vocabulary out of the built asset.
 
-## 18. Library tabs: injecting into Steam's own tab strip
+Performance state mirrors Valve's `CMsgSystemPerfState` (`Core/NativeQamPerfProjection.cs`). Valve's "no game" is pseudo-app 769, not 0; publishing 0 made the header look up a blank name while a game ran (2026-09-02). The header is driven by Steam's AppID as soon as Steam names a game, not by RTSS discovery (2026-08-31). Since 2026-09-06 TDP is two sliders, Sustained (PL1) and Boost (PL2), bound to observed device values and writing only on a completed edit; Steam's saved TDP setting is never replayed.
 
-The goal: user-defined tabs — filter-driven, plus one per memory card — rendered **inside Steam's library UI**, indistinguishable from Steam's own.
+Brightness (`Shell/NativeQamBrightnessService.cs`) polls every 2 s and stamps each read with a revision so stale readback is rejected. Matching readback is applied even when the user asked for that same percent; dropping it once left Steam's initial 100% in place.
 
-**The wrong model, fully removed** (device-verified): Steam _collections_. Collections render under the "Collections" tab, never as top-strip tabs — a collection-backed implementation shipped briefly and looked nothing like the goal. The one-time cleanup that deletes those legacy collections is all that remains of it.
+Rows are mounted through the component host in the toolkit's `components.ts`. It resolves Valve's primitives by localization token and source shape, wraps `React.useMemo` once, and when the Quick Access tab array passes through, replaces two panels with wrappers built from Valve's own `PanelSection`, slider, dropdown and toggle. Nothing enters the DOM and no CSS is injected. No glyph is used twice, because the panel is navigated by shape before the label is read.
 
-The shipped mechanism (`Core/SteamLibraryTabs.cs`) replicates what TabMaster does on SteamOS, without Decky:
+`tools/WsgmLibTest/qam-harness.mjs` plays host for the shipped asset but acknowledges every request without performing it: it proves rendering, never a write path, and is attended only. Whether a row renders is a device question, answered on the Claw and dated in `docs/steam-cef.md`.
 
-1. **Capture webpack.** A resident script pushes a fake chunk into `window.webpackChunksteamui` to obtain `__webpack_require__`, then walks the loaded module cache looking for React (the module exposing `createElement` + `useMemo` + `version`).
-2. **Hijack the dispatcher slot.** `React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE.H` holds React's current internal dispatcher; the script wraps it so every `useMemo` **result** flows through a patch function.
-3. **Patch the tab array.** The library's tab list is recognized inside those memo results by its shape (a tab with `id === 'AllGames'`); WSGM's tabs are appended to it. Each injected tab is a **fake in-memory collection** — a plain object exposing exactly the fields Steam's grid component reads — so Steam renders the tab's contents through its _own_ grid, with its own sorting and details. No real collection is created; nothing is persisted inside Steam.
-4. **Membership is computed by WSGM**, not by Steam: each custom tab's filter tree (installed state, platform, regex on titles, release/played dates, size on disk, tags, collections, white/blacklists, card contents — nested under AND/OR groups) compiles to a JavaScript predicate that runs once per sync inside `SharedJSContext` over the app store, returning app-id sets. User-authored regexes pass a safety gate first — a static reject for nested quantifiers plus timeout probes across several alphabets — because a catastrophic pattern would otherwise freeze Steam's whole front end, persistently, on every sync.
+## Steam's Storage and Screensaver pages
 
-Resident-script hygiene, learned the hard way: everything lives under `window.__wsgm`; installs are **version-gated**, not merely sentinel-guarded — a running Steam session keeps whatever observer was injected into it, so after a WSGM upgrade the sentinel alone would leave the _old_ code running until Steam restarts. A version mismatch disconnects the old instance and installs the new one.
+Big Picture ships a complete storage UI that never appears on Windows. It hangs off one question, `StorageDeviceManager.IsServiceAvailable`, asked over the WebUI service transport; nothing answers, so the pages stay inert. `SteamStorageSurface` claims `SendMsg` on the transport and answers `StorageDeviceManager.*` from WSGM's state; every other message passes through untouched.
 
----
+`Shell/SteamStorageBridge.cs` feeds it and reimplements nothing: eject goes to `RemovableDriveManager`, format and registration to `SdFormatManager`. The two managers know a card differently (disk number versus device instance path), so the bridge joins them through what Windows reports about mounted volumes; before that, Steam saw a reader with no volume and offered to format a card holding a library. `has_steam_library` is read from the card's own marker, not Steam's registration: a blank card showed true on the strength of the previous card's entry (Claw, 2026-09-11). Library paths travel in `mount_paths`, because Steam's eject looks up the block device whose mounts contain the folder path.
 
-## 19. Memory cards: identity, badge, and staying fresh
+Steam's page never sends Format. Its Format Drive modal sends Adopt, because on SteamOS adopting a drive with no filesystem is what erases it. The bridge decides by the disk: no mountable filesystem means erase and register, behind a switch that defaults off; a filesystem present means register what is there. Trim is offered whenever a volume is mounted and refused with its reason when the reader does not pass it. An empty state after the first scan is still published: "no removable drives" is a truthful answer, and refusing to answer leaves Steam's spinner up. Both eject surfaces reach `Shell/LibraryPolicy.cs`.
 
-### The card model
+The September 2026 beta brought Big Picture's screensaver to Windows, on its own idle timeout and holding no power request. WSGM leaves it Steam's and adds two rows, "Turn display off after (on battery)" and "(plugged in)", to the Screensaver section of Customization through `SteamScreensaverSurface`. They edit the active scheme's display timeouts through `Shell/DisplayTimeouts.cs`, the same owner behind the overlay's Power page; nothing caches, both read Windows each time. The gate reports Steam's screensaver timeouts, and `Core/DisplayTimeoutPolicy.cs` bounds each display timeout by the one Steam pairs with it, so the display cannot go dark before the screensaver starts. A timeout under its bound is raised once; a refused write is logged, not retried. Live on the beta (2026-09-11): the screensaver reported 5 min plugged in, and the display timeout was raised from 1 to 5 min. The report is dropped whenever the patch does not hold, because the bound once outlived a switch to the Stable client, which has no screensaver.
 
-A card _is_ its contentid (§17). `Shell/LibraryTabManager.cs` scans mounted external volumes for `<X>:\SteamLibrary\libraryfolder.vdf`, reads the identity, and reconciles a tracked-card database in `config.json`: games (from the `appmanifest_*.acf` files) are remembered **while the card is ejected**, so its tab and game list survive unplugging — MicroSDeck's model, rebuilt for Windows. External SSDs and HDDs count too: Windows reports them as `DriveType.Fixed`, so the scan accepts Fixed _and_ Removable and classifies by the storage stack's hotplug info instead (§15) — and it must open the physical disk with **query access only**, because `GENERIC_READ` on `\\.\PhysicalDriveN` requires elevation the desktop-launched process doesn't have, and every disk would silently vanish.
+## Libraries
 
-### Two-way rename sync
+Adding a library to the running client is `SteamClient.InstallFolder.AddInstallFolder(path)` in `SharedJSContext` (`Core/SteamCdp.cs`): Steam adopts, persists, mounts and scans on its own thread. The in-process route through `CApplicationManager::AddLibraryFolder` destroyed the library list and is abandoned. With Steam closed, `Shell/SteamLibraryVdf.cs` splices `config\libraryfolders.vdf` byte-exactly in Steam's own dialect (verified against real libraries, 2026-08-10).
 
-A card's name lives in three places: WSGM's tab, Steam's library label, and the Windows volume label. Renaming in the Card Manager pushes to all three (live `SetFolderLabel` over the bridge, or byte-preserving vdf label edits when Steam is closed; volume label truncated to the filesystem's cap). Renaming inside _Steam_ flows back the other way. The sync is anchored on a stored `LastSteamLabel` — the label last seen _in agreement_ with WSGM's name — because Steam only flushes `libraryfolders.vdf` on exit: right after a live rename the file still holds the old label, and a naive "follow Steam" rule would read that stale value and revert the user's rename. Names follow Steam only while WSGM's name equals `LastSteamLabel`; a WSGM-side rename holds until Steam's file catches up.
+The identity rule stands: a library is its `contentid`, never its path or letter. Steam keys install folders by path and never dedupes (live client, 2026-08-20). Pull a card and its registration stays behind, unmounted, with its app list and capacity; add the new card at the same path and Steam appends a second entry. That is "the new card shows the previous card's games at the right capacity". `RefreshFolders()` does not dedupe; a second add at a mounted path is refused `NotWritableFolder`, which here means "already registered"; a registration stays mounted with zero capacity when its folder is deleted, so mounted proves nothing. WSGM purges same-path registrations before adding, removes every match, and prefers the mounted entry when relabelling. `nFolderIndex` is a stable id, not an array position (2026-08-23), so removals iterate one snapshot in order.
 
-### The in-page badge
+Two rules are new since 1.x. A card is named by its own `libraryfolder.vdf` marker, never by Steam's config label, which belongs to a path registration and survives a swap onto the next card's id; two cards flipped names on every swap (Claw, 2026-09-05), and the old two-way `LastSteamLabel` sync is gone. And a drive letter is a mount point Windows re-points on its own, so a rename resolves the letter to a volume GUID path once, validates the marker through it, and addresses every write to the volume. `AddInstallFolder` is the one call that needs a letter path; its marker re-read sits immediately before it. An unmounted library cannot be renamed.
 
-An "On: ⟨card⟩" pill inside Steam's own UI shows when the game being viewed lives on a tracked card. Everything about it is shaped by three findings:
+`Shell/LibraryPolicy.cs` owns every transition, because a media-level eject remounts the card within seconds and the monitor used to put back the registration the user had just ejected. An eject is now an intent recorded against the volume and its identity, cleared only by the media leaving, a different card in the slot, or an explicit adopt.
 
-- **Current-game detection** (`Core/SteamPageBridge.cs`), in priority order: the **focused element's React fiber** — Big Picture keeps DOM focus on the selected control, and walking the fiber's parents finds the owning component's `props.appid` — which identifies carousel covers, game pages, and imageless non-Steam shortcuts alike (live-verified with a shortcut that had zero artwork). Fallback: the largest _wide_ library-asset image (`assets/<appid>/…`) that straddles the horizontal viewport center **and** passes `checkVisibility` — a stale, faded-out hero from the previous game is still in the DOM and must not win (live-reproduced). The SPA route in `SharedJSContext` (`/library/app/<appid>`) is a third signal for the C# side; the _visible window's_ own `location` is _stale_ and never used.
-- **Re-render triggers**: a `MutationObserver` on `childList` + `src` (page navigations swap the hero image) _plus_ a 2-second interval — because a cover-flow focus change may only shuffle CSS classes and fire **neither** watched mutation, leaving a stale badge on a game with no images.
-- **Boot timing**: `SharedJSContext` is ready long before the visible Big Picture window exists, so at boot the tab sync succeeds while the badge push finds no target. The sync result carries that separately (`BadgesPushed`), and the boot loop keeps retrying _just_ the badge push until the window appears. Steam restarting mid-session (a client update) re-triggers the whole sequence via a dead→alive edge on the Steam process monitor.
+Formatting (`Shell/SdFormatManager.cs`) is three destructive stages: clean and create the partition; wait for the volume to appear, then format with up to three reverified attempts; assign a letter only when one is still needed. They are separate because `format` straight after `create partition` fails with "no volume selected" whenever the volume manager is slower than diskpart; a 512 GB card lost that race every time while a 256 GB card in the same reader won it. Before every destructive step the disk is reopened and its identity compared. The script is written under a GUID name, raised to high integrity, and consumed by an elevated diskpart. The card's existing registration is removed by contentid first, a fresh contentid goes into marker and config alike, and TRIM follows, best-effort. The card keeps its drive letter, because emulator front-ends store absolute paths. Any writable folder or network share can be registered through the same add flow.
 
-### Staying fresh without polling Steam
+## Library tabs
 
-Installing a game to a card should show its badge without the user opening anything. `Shell/CardAcfWatcher.cs` watches each mounted card's `steamapps` for `appmanifest_*.acf` **file-name events only** — an install creates its manifest immediately and an uninstall deletes it, while download progress merely rewrites contents, so a multi-gigabyte download does not re-sync every few seconds. One subtlety with teeth: a `FileSystemWatcher` holds a directory handle on the card, and `FSCTL_LOCK_VOLUME` fails while _any_ other handle is open — WSGM would veto **its own** Safe Eject (§15) and its own format. Both flows stand the watcher down first; it resumes on its own reconcile cycle.
+User-defined tabs render inside Steam's tab strip, indistinguishable from Steam's own. Collections were the wrong model (they render under the Collections tab) and are removed; `Core/SteamCollections.cs` survives as a read-only filter bridge and a one-time cleanup of ids older builds created.
 
-### Noticing the card itself, not just its files
+`Core/SteamLibraryTabs.cs` is the one remaining legacy resident script, outside the patch manager until an attended migration. It finds React through the toolkit's resolver by a unique source fingerprint and installs a getter on React's dispatcher slot (`__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE.H`) so every `useMemo` result passes through `patchTabs`. The library's tab array is recognized by a tab with `id === 'AllGames'`; WSGM's tabs are appended as fake in-memory collections that Steam's own grid renders. Nothing is persisted in Steam. WSGM supplies only `window.__wsgm.tabs`, `tabOrder` and `hiddenTabs`; hiding is omission, and a hidden native tab reappears untouched.
 
-Swapping a card has to reach Steam, or the library list quietly describes a card that is no longer there. `Shell/CardVolumeMonitor.cs` reconciles Steam's registrations against the card actually in the reader, on insertion and removal.
+Membership is computed by WSGM: each filter tree in `Core/LibraryFilter.cs` compiles to a pure JavaScript predicate over `appStore`. User regexes pass a gate first: at most 64 characters, no `(?` groups or backreferences, no nested quantifiers, then a 25 ms timeout probe across several alphabets plus one built from the pattern's own literals, because `([0-9]+)+x` passes an all-`a` probe instantly and would hang V8 on a real title.
 
-The signal is a `RegisterDeviceNotification` subscription to **`GUID_DEVINTERFACE_VOLUME`**. Two alternatives were rejected for concrete reasons. The broadcast `DBT_DEVTYP_VOLUME` message is delivered only to _top-level_ windows, and WSGM's notification window is message-only, so it would never arrive — an explicit device-interface registration does reach a message-only window. And matching a WMI `Win32_DiskDrive` model string (the approach in an earlier Playnite plugin of the maintainer's) only ever works for the one reader it was written against, quite apart from WMI being COM, which this NativeAOT process cannot use at all.
+The 2026-09-05 audit removed the old walk of the require cache, which could poison exports for the session; the script now matches source without execution. The accepted fragility is the dispatcher slot name and the `Library_FilteredByHeader` marker. Kill switch: `window.__wsgm.disableTabs()`; a Steam restart also recovers. The boot sync waits for the Big Picture window plus `webpackChunksteamui`, `collectionStore` and `appStore`.
 
-The notification arrives _before_ Windows has finished mounting and lettering the volume, so the reaction settles for a few seconds and then rescans drive letters rather than trying to resolve the reported device path back to a mount point. What it compares is the card's own marker `contentid` against the ids registered for that path — Steam's live folder API exposes no content id whatsoever, which is why the comparison reads Steam's configuration file.
+## Memory cards
 
-Removal needs one extra piece of state, and it is worth saying why. Once the media is out, the drive letter simply disappears (probed: not "present but not ready" — gone from the drive list entirely), so the path drops out of any present-volume scan and nothing could ever conclude that a card _left_. Nor can staleness be inferred from Steam's list alone: a registered path that is currently unreachable might be an external drive or a network share the user unplugged deliberately, and purging that would throw away a library WSGM never created. So removal is driven only off paths the monitor positively identified as removable card libraries _while they were mounted_. A card that was already out when WSGM started is deliberately left alone.
+A card is its contentid. `Shell/LibraryTabManager.cs` scans external volumes for `<X>:\SteamLibrary\libraryfolder.vdf` and reconciles a tracked-card list in `config.json`; games are remembered while the card is ejected, so its tab survives unplugging. Fixed and Removable drives both count, classified by hotplug info, and the physical disk is opened with query access only, because `GENERIC_READ` needs elevation.
 
----
+Rename sync is one-way now: the marker is written first, and only when the medium reads back the new name do the cache, Steam's label and the volume label follow.
 
-## 20. The artwork changer
+The badge is a toolkit surface, `SteamLibraryBadgeSurface`, fed by `Shell/LibraryBadges.cs`. The beta broke the old in-page script, which anchored under a game page's hero art by pixel measurement. The beta's tile is one exported `React.memo`, so the toolkit claims its `type` and finds Valve's Steam Input badge in the rendered tree by identity; the badge sits immediately left of it and shows exactly when Valve shows that row. It is tile-relative, so Big Art Mode (`library_home_big_art`) changes nothing and is only logged. The text is the library name alone; green means installed, grey not, which is what a disconnected card amounts to. A game on no listed card is `Internal` while installed; one installed nowhere gets no badge (maintainer's choice, 2026-09-11, against the beta).
 
-Grid, hero, logo and wide art come from SteamGridDB (the user supplies a free personal API key; none is bundled) and are applied through Steam's own client API over the bridge: `SteamClient.Apps.ClearCustomArtworkForApp` then `SetCustomArtworkForApp(appid, base64, ext, type)` — so Steam persists and renders the change live, no restart. The clear's promise resolves _before_ the clear finishes (observed in decky-steamgriddb, confirmed here), so a settle delay sits between clear and set — issuing them back-to-back races Steam against itself. Icons are the exception: Steam has no client API for them, and the modern per-app cache is versioned, so icon changes are refused rather than done wrong.
+The game page names its library too, as a stat after Last Played and Play Time. The play bar is mobx observer classes whose instances pin a non-writable `render`, so no claim reaches the row; the stat is a transform on the toolkit's shared JSX-runtime claim. Offline checks pass on Stable and the beta; the maintainer confirmed the page on Stable (2026-09-11).
 
-**Non-Steam shortcuts are the interesting case.** A shortcut's generated app id (≥ 2³¹ — the high bit is the marker) means nothing to SteamGridDB, so a lookup by id can only 404. The flow therefore resolves the _SGDB game_ up front: entering the changer with a shortcut auto-searches SGDB by the shortcut's name and asks the user to pick the match — once. The association is persisted (`SgdbLinks` in `config.json`), so the question is never re-asked; re-picking overwrites it. Shortcuts appear in the target list at all because the games list reads `collectionStore.allAppsCollection` and flags `BIsShortcut()` apps — the `type-games` collection Steam exposes excludes them (live-verified).
+Home's carousel lists the attached libraries (`SteamHomeCarouselSurface`, fed by `Shell/HomeCarousel.cs`). Steam builds one array of app ids from four collections, capped at 20, and hands it to the carousel and its background; the gate replaces that array, so Steam's own components draw the result. Games on a pulled card leave; uninstalled games are greyed when wanted; when nothing qualifies, Steam's own list stands in. Home passes `overscan: games.length`, which mounts every tile, harmless at 20 and a flood at a whole library, so the gate resets it to the default of 3. Read from the bundle on 2026-09-11.
 
-The current custom art is previewed under each slot: Steam persists applied art as predictably named files under `userdata\<account>\config\grid\` (`<id>p` grid, `<id>_hero`, `<id>_logo`, bare `<id>` wide), so the preview is plain local file reading — no network, no bridge.
+`Shell/CardAcfWatcher.cs` watches each card's `steamapps` for `appmanifest_*.acf` name events only: an install creates the file, an uninstall deletes it, a download merely rewrites contents. Its directory handles would veto WSGM's own Safe Eject (`FSCTL_LOCK_VOLUME` needs the volume otherwise unopened), so eject suspends it.
 
----
+`Shell/CardVolumeMonitor.cs` reconciles Steam's registrations on `GUID_DEVINTERFACE_VOLUME` notifications, which reach a message-only window where the broadcast `DBT_DEVTYP_VOLUME` never would. The notification arrives before the volume is lettered, so it settles 3 s and rescans. It considers Removable volumes only, purges only paths it saw as card libraries while mounted, and re-reads the marker immediately before acting because a pass can be seconds old. Since 2026-09-11 it runs in both modes, after Big Picture on the desktop kept showing a pulled card's library. It detects immediately while the live add waits for the window. It reports; `LibraryPolicy` decides.
 
-## 21. Applying per-game launch fixes
+## Header Wi-Fi indicator
 
-The de-elevation and Input Block wrappers (§4, §8) used to be something you copied to the clipboard and pasted into Steam by hand. WSGM now writes them into the **running** client over the bridge, from the Tools tab, and can take them back out again.
+Big Picture's header Wi-Fi icon is empty on Windows because Steam's backend sends device reports with an empty `wireless.aps` list, so `SystemNetworkStore` never sees a connected access point. WSGM's network gate merges the connected network from `WindowsRadio.GetWifiStatus` into the store through its own `SetDeviceInfo` ingestion. Wrapping `OnNetworkDevicesChanged` was disproven: the backend holds the callback it bound at init. The synthetic entry gets a no-op `MarkAsNotPresent` so periodic reports do not clear it; removal deletes it and calls `ForceRefresh`. Since 2026-09-11 the indicator follows `Cef.WifiIndicator` in both modes: game-mode-only left the header empty next to Explorer until Steam's network page started a scan. Any access point seen in a live probe may be WSGM's own.
 
-Steam needs two different APIs for this, because it treats the two kinds of library entry differently:
+## Artwork
 
-- A real Steam title takes `SteamClient.Apps.SetAppLaunchOptions(appid, value)`, where `%command%` expands to the game's own command line.
-- A **non-Steam shortcut** cannot use that at all — the exe-replacement launch option is ignored and the original target runs anyway (§8). There the wrapper is written into the shortcut's Target with `SetShortcutExe`, and the real program moves into its Launch Arguments with `SetShortcutLaunchOptions`.
+`ArtworkSearch` (`Core/ArtworkProviders.cs`) asks every ready provider at once rather than falling back in order, so a slow or empty primary cannot hide a good secondary; declaration order decides ties, so SteamGridDB leads. Screenscraper.fr issues developer credentials per application, so none ship and the user supplies their own. It indexes emulated systems by ROM, so it answers title searches only, and its media names (`box-2D`, `wheel`, `fanart`) are mapped onto Steam's slots inside the provider. HTTP 429 is the thread or minute quota, 430 the daily one. A source never asked and a source that had nothing both produce an empty grid, so every refusal is named on screen.
 
-Four things worth knowing, all confirmed against a live client:
+Applying is unchanged (`Core/SteamArtwork.cs`): `ClearCustomArtworkForApp`, about 500 ms, then `SetCustomArtworkForApp(appid, base64, ext, type)` on `SharedJSContext`, because the clear's promise resolves before the clear finishes. Icons need filesystem writes and are refused. A non-Steam shortcut's generated id means nothing to SteamGridDB, so the changer searches by name once, asks the user to pick, and persists the link in `SgdbLinks`. Shortcuts appear because the list reads `collectionStore.allAppsCollection` and flags `BIsShortcut()`; the `type-games` collection excludes them (live-verified). Current art is previewed from `userdata\<account>\config\grid\` (`<id>p`, `<id>_hero`, `<id>_logo`, bare `<id>`), plain file reading.
 
-- **Steam stores these values verbatim.** It does not add quotes, strip quotes, or touch backslashes. Its own shortcuts hold the Target _quoted_ with single backslashes (`"C:\Games\…\game.exe"`), so WSGM supplies those quotes itself. The obvious-looking shortcut of JSON-encoding the path is wrong on Windows — it doubles every backslash.
-- **The change is live and durable immediately.** `shortcuts.vdf` and `localconfig.vdf` are rewritten within a second, by Steam, on its own thread. No restart, and WSGM never writes those files itself — hand-editing them is exactly the thing that _would_ need a restart.
-- **Reading back is a subscription, not a getter.** `RegisterForAppDetails` calls back with the current details and again on every change, so each read wraps it in a promise with a timeout and unregisters on both paths. (`GetLaunchOptionsForApp`, despite the name, returns the launch _menu_ list.)
-- **The start directory is never touched.** The game's own folder has to stay the working directory.
+## Applying per-game launch fixes
 
-Because configuring a shortcut _overwrites its Target_, the original values are snapshotted into `config.json` before the write — that snapshot is the only remaining record of what the shortcut really points at, and it is what "Remove launch fixes" restores. Switching a game from one fix to another keeps the first snapshot rather than recording WSGM's own values over it.
+`Core/SteamLaunchConfig.cs` writes the de-elevation and Input Block wrappers into the running client. A real title takes `SetAppLaunchOptions`. A non-Steam shortcut ignores an exe-replacement option, so its wrapper goes into the Target with `SetShortcutExe` and the real program into `SetShortcutLaunchOptions`. With `Cef.Enabled` off, every button falls back to the clipboard.
 
-The panel targets whatever game you are looking at, using the same current-app detection as the badge and the artwork changer (§19). If it cannot tell — you opened the panel from the library root — it asks, with a picker built on the same sub-view machinery as everything else in §22. With the Steam integration switched off, every one of these buttons falls back to copying the command, so the feature degrades instead of disappearing.
+The four confirmed facts hold. Steam stores values verbatim, so WSGM supplies the quotes and never uses `JSON.stringify(path)`, which doubles backslashes. The change is live and durable within a second, written by Steam; `shortcuts.vdf` and `localconfig.vdf` are never hand-edited. Reading back is `RegisterForAppDetails`, a subscription with a 3 s timeout and unregister on both paths. `StartDir` is never written.
 
----
+Existing launch options are composed, not replaced, so `%command%` keeps expanding; a user prefix ahead of it is preserved byte for byte and only logged. A shortcut's original values are snapshotted into `LaunchWrappers` before the write, unwrapping an already-wrapped command so WSGM's own wrapper is never recorded as the original.
 
-## 22. Overlay sub-views and the peer keyboard window
+## Download-queue sorting
 
-The 1.2 features live as **in-place sub-views** of the quick-access Tools tab (the tab builder, the card manager, the artwork changer, the launch-fix game picker), not popups — a Popup/Flyout would be unreachable by `GamepadNavigation`, which is scoped to the window. All of them are _self-drawing_: each navigation level rebuilds the content control, every interactive element is a `Button`, so D-pad/A/B navigation works with zero extra focus plumbing. The shared machinery — a stack of render thunks (`Navigate`/`Back`), row builders, text entry, one-shot notices — lives in a common base (`Overlay/OverlaySubView.cs`); while a sub-view is open, LB/RB tab switching is suppressed and B pops one level instead of closing the overlay.
+Name/Size/Type buttons in the "Up Next" header reorder the queue through `SetQueueIndex` (`Core/SteamDownloadSort.cs`, live 2026-08-12). The buttons are built from Steam's `Focusable`, because a plain DOM injection is invisible to the gamepad focus tree. The lookup is tight: a plain function under 1500 characters destructuring the quoted `"flow-children"` key with `onActivate:`, `focusClassName` and `focusWithinClassName`; a looser match once rendered a text area into the header.
 
-Text entry gets its own **peer window** (`Overlay/KeyboardWindow.axaml.cs`): the sidebar is too narrow for a usable keyboard, so a separate window opens beside it and gamepad focus _crosses between the two windows at their edges_ — D-pad off the sidebar's left edge lands on the keyboard, off the keyboard's right edge lands back. Three integration rules keep it honest:
+Since 2026-09-11 the sorter no longer wraps `jsx`/`jsxs` itself. The library stat on the game page needs the same runtime, and two wrappers hand each other's originals back on removal, so the toolkit owns one claim and the sorter registers its header transform through the bridge's `elements` gate. It therefore needs the bridge and keeps it up on its own. The resident went to version 3 and unwinds a version 2 wrapper it finds.
 
-- The keyboard's bounds are part of the overlay's **tap-outside hit-testing** (§5) — otherwise the first touch on a key reads as "outside" and dismisses everything under the user's finger.
-- Only **one** gamepad navigation is active at a time; the sidebar's stands down while the keyboard owns focus.
-- Positioning happens **after layout settles**: the window applies its UI-scale transform on open, but `Bounds` only reflects it on the _next_ layout pass — placing it immediately used the unscaled size and put the window in the wrong place at any scale other than 100 %. It repositions again on `SizeChanged`, right-aligned against the sidebar so the focus-crossing edge stays adjacent even when space runs out.
+Size means bytes left to download. A restarted client reports zero total for unplanned apps, which is unknown, not smallest, and is parked at the end in both directions. The scope is the entire pending list renumbered from zero, which empties "Scheduled" by design and resumes a paused queue, as dragging to the top does. One `SetQueueIndex` per item at 120 ms. It follows `Cef.DownloadQueueSort` in both modes since 2026-09-11.
+
+## Coexistence and what the beta brought
+
+Steam's CEF allows concurrent CDP clients, and CSSLoader-Desktop only appends and removes `<style>` nodes in `document.head`. WSGM's resident scripts live under `window.__wsgm`, its glyph stylesheet is one `<style class="wsgm-glyph-style">` removed by that class only, nothing named `css-loader-style` is ever touched, and the flag and port are never disabled. Glyph replacement copies CSSLoader's Handheld Controller Glyphs theme: `content:` rules on Valve's glyph images, the plugin supplying artwork and WSGM the selectors. The probe reads the parsed stylesheets rather than the DOM, because the glyph nodes exist only while a controller screen is open (verified 2026-08-29).
+
+The beta also brought per-source idle settings (not revived: dim and sleep there are SteamOS backends) and Big Art Mode (read and logged, nothing to revive).
 
 ---
 
-## 23. Display profiles: resolution, refresh rate, DPI and HDR
+## Device integration
 
-Early versions could only force 100 % DPI. Display management now covers **resolution, refresh rate, scaling and HDR**, per monitor, with **separate values for Desktop and Game mode** (`Core/DisplayProfiles.cs`, `Core/DisplayScale.cs`).
+WSGM knows nothing about hardware. A device plugin teaches it one machine: power limits, fans, lighting, the controller, motion, OEM buttons. Device Integration is optional; with it off, the shell, overlay, lease, RTSS and recovery still work.
 
-Four mutually exclusive modes, because these are genuinely different intentions and blending them produced surprises:
+### One slot, no ambiguity
 
-- **Off** — WSGM never touches display settings.
-- **DPI only** — the original behavior, including its crash-safe restore path.
-- **Automatic profiles** — remembers what was last used in each mode and restores it on the next switch.
-- **Fixed profiles** — applies exactly the values configured per monitor.
+Exactly one installed package may exist, under `%ProgramFiles%\WSGM\DevicePlugins\installed\<id>`. Startup counts package roots before anything else runs, and two or more refuse normal startup with a message listing every root. WSGM never ranks one package over another, because there is nothing to rank with: a package is administrator-installed hardware code running with WSGM's authority. There are no trust tiers, so ambiguity is refused rather than resolved.
 
-The subtle one is **automatic**. It captures _only at the moment of a Desktop/Game transition_, never continuously — because an exclusive-fullscreen game changes the display mode while it runs, and a continuous capture would quietly adopt that temporary mode as the user's saved preference. Capture-at-the-boundary is the difference between "remembers your setup" and "slowly rewrites it".
+Replacement goes through the fixed `.staging` and `.previous` siblings while the `Global\WSGM.DevicePackageSlot` mutex is held, published as two moves, so discovery never sees a half-published package. The manifest carries six fields; identity and capabilities come from plugin code, so the manifest cannot disagree with what the plugin does.
 
-Profiles are keyed by **stable monitor device identity**, with the current GDI source name retained only for applying the change, so a display keeps its settings across docking and re-cabling rather than following whichever port it happened to be on.
+### In-process, deliberately
 
-**HDR** goes through DisplayConfig advanced-color get/set packets aimed at the path _target_, not its GDI source. It is offered only when the currently active target reports advanced-color support, and — this is the part that matters — a persisted HDR flag is never applied to a display that currently reports no support. A profile saved on a display that used to support it must not force it onto one that does not.
+`ShellSession` creates at most one `DeviceCoordinator`. It reserves `Global\WSGM.DeviceOwner` for the process lifetime, serializes every transition through one gate, and loads the entry type into a collectible `AssemblyLoadContext`. That context isolates dependency resolution, not crashes: a process-fatal plugin failure terminates WSGM with it. Resolution is host-first, and the SDK and the WinRT runtime pair always come from the host. CsWinRT registers a process-global `ComWrappers` once, so a second `WinRT.Runtime.dll` from the package broke whichever side initialized second; on the Claw it was WSGM's own Wi-Fi and Bluetooth queries that died (2026-09-01).
 
-Recovery follows §12's rule: panic and uninstall paths apply the last known **Desktop** profile without first capturing the possibly half-torn-down current mode, and a pending DPI-only snapshot is restored even if display management has since been switched Off.
+The resident common `PluginHost` admits this runtime through `DevicePluginCompatibilityAdapter`. The coordinator keeps machine policy and the controller cleanup ordering.
 
----
+### Lifecycle
 
-## 24. Power: keeping the device awake, and letting the screen go dark
+Detect is side-effect free. Start receives a cycle generation and a private state directory. The plugin then publishes a descriptor set (at most 128 capabilities in 16 sections), capability states, physical devices, controller samples, OEM controls and a settings manifest. Every command funnels through `DeviceCoordinator.ExecuteCapabilityAsync` with a 5 s timeout. Resume advances the cycle generation, and anything carrying a stale generation is refused. Stop closes admission, quiesces in-flight commands, runs the controller handoff, stops the plugin, and unloads the context only when cleanup was verified. A background fault gets two restarts, then Device Integration faults for the run with a manual retry.
 
-A handheld's power behavior is the difference between "downloads finish overnight" and "I came back to 4 %". Three related systems, all on the quick-access **Power** tab.
+A command outcome is `AppliedVerified`, `AppliedUnverified`, `TimedOut`, `Indeterminate` or `Rejected`. The middle two show as Uncertain and are never retried automatically, by AutoTDP or by anything else; a new user action or a new cycle supplies recovery. The plugin keeps a bounded recovery journal of temporary state it changed and could not restore, and replays it on the next start when the firmware identity matches.
 
-### Keep-awake, and why it is the whole feature
+Declared settings are rendered by WSGM and re-resolved against the declaration on every apply. Authored profiles (a fan curve or a colour) are built in Settings, selected in the overlay, referenced by id rather than copied, and validated against the live descriptor at apply time. Glyphs are static, hash-locked plugin data; any mismatch leaves Valve's glyphs in place.
 
-Research-settled, and worth stating plainly because it disappoints people: **downloads during real Modern Standby sleep are impossible for a Win32 application.** The Desktop Activity Moderator suspends every desktop process on sleep entry and there is no opt-out. So the achievable thing is not "download while asleep" — it is "don't fall asleep", which is the same model Valve ships as SteamOS's Display-Off Downloads.
+### Controller management
 
-WSGM holds a Windows power request (`PowerCreateRequest` + `PowerRequestSystemRequired`, `Core/WakeLock.cs`). The display still times out and goes dark; Wi-Fi and Steam keep running. Windows' documented limits apply and are not worked around: indefinite on AC, while on battery the OS force-terminates the request roughly five minutes after the sleep timeout expires, and the power button always wins.
+`ControllerManager` is the one owner of the virtual target, WSGM's HidHide delta and UI capture. The target is a VIIPER virtual USB device over usbip-win2's signed driver. The default is a Steam Deck, which carries the whole Neptune frame including all four rear controls and stick touch; Xbox 360 and DualShock 4 are selectable per running application. Motion is encoded as raw Deck counts, because normalized axes gave Steam a motion source with no usable gyro. HidHide hides the physical pad from games. WSGM allowlists itself before the plugin's cycle starts, because Handheld Companion's leftover allowlist had hidden the pad from SDL and the plugin, and nothing said so (Claw, 2026-08-29).
 
-There are **two independent holds**, each its own request so `powercfg /requests` attributes them correctly:
+Make-safe keeps two orderings: the target is removed only after the physical release has concluded either way, and HidHide entries only after the target is gone. Anything earlier exposes a device the plugin still holds, which is the duplicate-input state the single target exists to prevent.
 
-- A **manual toggle**, a three-state cycle: off → standby lock → standby _and_ display lock. The third state holds a separate `PowerRequestDisplayRequired`, acquired before the previous one is released so a step never opens a gap.
-- An **automatic download hold**. `Shell/KeepAwakeService.cs` polls Steam's own download overview over the CEF bridge every 30 seconds. Two details were found the hard way: the Windows client's active state string is `Downloading`, not the `Updating` that Linux-side documentation describes; and release is debounced over two consecutive inactive polls so gaps between queued items do not flap the hold. An unreachable poll counts as _inactive_, so a dead Steam can never pin the device awake indefinitely.
+The driver is installed only by setup's explicit task. INV-020 forbids the runtime from installing a driver, and the concrete reason is that installing usbip-win2 re-enumerates every USB 3.0 hub, which on a handheld drops the built-in controller, the touch digitiser and the keyboard at once. A missing prerequisite makes controller management unavailable and nothing else. The virtual Deck costs under 1 % of the machine (Claw, 2026-08-29).
 
-### Knowing what is actually holding the machine awake
+### Motion from the legacy sensor API
 
-The keep-awake row carries an indicator dot — green free, yellow standby-blocked, red display-pinned, grey unknown — and below it a **"What's keeping this awake"** sub-view listing every requester on the system, grouped so that thirty identical Steam requests read as `steam.exe ×30`, with caller kind, pid, path and reason string.
+The Claw's pad HID never streams the IMU. Intel's sensor stack classifies both LSM6DSO sensors as `SENSOR_TYPE_CUSTOM`, so WinRT does not expose the accelerometer and suppresses unchanged gyroscope readings. `LegacyPhysicalMotionSensors.cs` reads both physical collections through the legacy `sensorsapi` COM interfaces and uses the hardware report counter to tell a fresh sample from a repeated poll.
 
-This reads the undocumented `NtPowerInformation(GetPowerRequestList)` directly against `ntdll`, because the documented wrapper rejects that information class. The decoders are bounds-checked ports from WakeWatch (the maintainer's tray tool, same colour vocabulary deliberately), and the governing rule is that **any structural surprise yields grey "unknown", never a false all-clear** — a wrong "nothing is holding this awake" is worse than admitting ignorance. It needs elevation; denied reads say so rather than showing an empty list. Unlike the summary line, the full list deliberately does _not_ hide WSGM's own request: the row above already explains WSGM's holds, and a list answering "what is holding this awake" must not omit an answer.
+The gyro carries a real zero-rate offset. Two eight-minute stationary captures hours apart measured +0.75, -0.37 and -0.14 degrees per second, identical flat and tilted. Nothing downstream removes it, so a Deck target that reports it drifts the view forever. `StationaryGyroBiasCalibrator` measures it from 200-report rest windows and subtracts it. Subtraction only: a deadband would trade drift for a dead zone around rest.
 
-The tab also carries four **idle-timeout rows** (screen-off and standby, on battery and plugged in) that cycle presets through the flat powrprof value-index API rather than parsing `powercfg /q` output — the same localized-output trap that bites `netstat` parsing.
+### OEM buttons
 
-### Muting while the screen is off
+The plugin publishes its controls; `DeviceOemActionRouter` maps a press to one action from a closed vocabulary. Assignments are authored in plugin code and there is no rebinding UI: every handheld on the market maps onto a Steam Deck controller with nothing left over, so WSGM is not a remapper.
 
-Keep-awake deliberately lets the display time out while downloads continue — and Steam plays a sound on every completed download, into a dark room. So there is a companion setting (off by default): mute while the screen is off, restore when it comes back.
+## The MSI Claw 8 AI+ A2VM package
 
-The signal is `RegisterPowerSettingNotification` for **`GUID_SESSION_DISPLAY_STATUS`**, which Microsoft documents as the one interactive user-mode applications must use (`GUID_CONSOLE_DISPLAY_STATE` is for services and kernel-mode; `GUID_MONITOR_POWER_ON` is the superseded legacy setting). Dimmed is _not_ treated as off — the screen is still lit in front of the user. The open question was whether that notification fires at all when a handheld's screen times out under Modern Standby. It does; device-verified.
+`src/WSGM.Device.Msi.Claw8A2Vm` is the reference plugin. Detection matches SMBIOS manufacturer `MICRO-STAR INTERNATIONAL CO., LTD.`, baseboard `MS-1T52` and SKU `1T52.1`, exactly. Start re-reads that identity and separately gates the EC firmware prefix `1T52EMS1.109` and MCU revision `0229`; a mismatch leaves those services `FirmwareNotVerified`. A different Claw is a different device.
 
-Coming back is where the care is, because there is **no way to ask**: no user-mode API reports current display power state, so a notification is the only mechanism, and a missed one would strand the device silent. WSGM therefore listens on every signal Windows has — all three display power settings plus session unlock — with a deliberate asymmetry that is the safety rule: **only the session setting may report the screen going dark** (console state describes whichever session owns the console, so acting on its "off" would mute the wrong session after a fast user switch), while **every** source may report it coming back.
+`ClawCapabilities.cs` publishes `power.primary-limit` and `power.boost-limit` (8 to 37 W), `battery.charge-limit`, `power.scenario`, `fan.mode`, `fan.curve` (six points, both fans under one snapshot because they share a heatsink), `fan.measured-rpm`, `telemetry.temperature`, `lighting.brightness`, `lighting.zone-color`, `controller.source`, `motion.source`, `haptic.rumble`, and, only when the driver answers, `display.variable-refresh`, `display.endurance-gaming`, `display.endurance-gaming-mode`, `display.shader-download`, `display.shared-gpu-memory` and `display.driver-vsync`.
 
-Three more rules make the restore robust, and each one is a bug that happened:
+### Presets and paired limits
 
-- The "we muted this" claim is cleared only after a **confirmed** unmute. Clearing it before attempting the read meant one transient failure to enumerate the audio endpoint stranded the mute permanently, with nothing left to retry.
-- A failed attempt retries on a timer that runs only while the claim is outstanding.
-- While muted, that timer also watches `GetLastInputInfo` against a baseline taken at mute time — keyboard, mouse or touch input means a lit screen, so the mute lifts even if the display-on notification never arrives. Note the blind spot this does not cover: it does not see gamepads or the power button.
+Four presets: Super Battery (8/9 W), Balanced (17/18 W), Extreme Performance (30/31 W) and Full Power (37/37 W, a WSGM addition at the device's maximum). The pair is PL1/PL2. Their EC scenarios on AC are Eco, Green, Sport and Sport; all four use Comfort on battery. WSGM selects the scenario before the watt limits, because firmware can reset limits, then derives Custom whenever any observed target stops matching. The mapping follows Handheld Companion's `ClawA1M` handler; it is source evidence, not an attended verification of the scenario's firmware effects.
 
-Restore direction is fail-safe and deliberately asymmetric with muting: only state 0 mutes, while **every other value restores**, including any state Windows may add later. An unrecognized state must never be the reason a device stays silent. Only a mute WSGM applied itself is ever undone — a user who muted on purpose stays muted — and the service restores on process exit, so a normal exit while the screen is dark cannot strand the device muted. A hard kill still can, which is why the setting defaults off.
+The sustained descriptor names its boost companion through `PairedPowerLimitId`. AutoTDP sends one watt target with `ApplyPowerPair`; the plugin writes both limits in the order that keeps PL1 <= PL2, then verifies or rolls back the pair.
 
----
+### Intel features
 
-## 25. Sorting the download queue
+Arc Sync (`ArcSyncTransport.cs`) drives the panel's variable refresh through Intel's Graphics Control Library. `ControlLib.dll` ships with the driver in System32 and is loaded by name; its absence means unsupported. Device-verified 2026-08-30: the panel reports 30 to 120 Hz, and a write to OFF and a restore both read back. Endurance Gaming and prebuilt shader download (`Intel3dFeatureTransport.cs`) use the same library's 3D-feature API. Driver VSync is Intel's gaming flip mode: measured 2026-09-10, the adapter offers application default, VSync on, Smooth Sync and capped FPS, and deliberately not VSync off. Shared GPU memory is not in IGCL at all (`IntelGraphicsMemoryTransport.cs`): it is `GpuSystemMemoryPinninglimit` under the adapter's `GMM` registry key, 13 to 87 %, default 57, effective after a restart. Measured 2026-09-10: the value read 57 and the adapter reported 57.07 % of installed memory, which ties the key to the feature.
 
-Big Picture's download queue can be reordered by dragging, which is miserable on a controller and impossible in bulk. WSGM injects **Name / Size / Type** sort buttons into the header of the "Up Next" section and reorders the queue through Steam's own `SteamClient.Downloads.SetQueueIndex` (`Core/SteamDownloadSort.cs`).
+### Recovery
 
-Three findings were each a real failure first:
+`ClawRecoveryJournal.cs` writes `temporary-state.v1.json` (16 KiB) with at most three entries: `msi-power`, `msi-fans` and `physical-controller` mode. On start the plugin restores an entry whose firmware identity matches and blocks the service after a failed restore. Charge limit and lighting are persistent user choices and are not reverted.
 
-- **The buttons must be built from Steam's own `Focusable` component.** A plain DOM injection renders and clicks perfectly — and is completely invisible to Big Picture's gamepad focus tree, which is to say useless on a handheld. Building from Steam's component puts them in the focus order and gets the footer hint for free.
-- **The injection point is the JSX runtime, not the component.** The section header rebuilds its own children after spreading rest props, so it can only be wrapped; and the download-list section is a MobX observer whose `render` is a non-configurable, non-writable own property on every instance, so it cannot be patched, deleted, or shadowed. Wrapping `jsx`/`jsxs` and intercepting the header element at creation is what is left. Some runtime modules re-export the same binding, so a wrapper that does not check for its own guard property ends up rendering the bar twice.
-- **The component lookup has to be tight.** A loose match on "flow-children" + "onActivate" also matches three chat components, and the registry hands back a _text area_ first — which rendered a textbox into the download header.
+The package is MIT because a reference nobody may copy is not a reference. A plugin links only the MIT SDK, never WSGM, so a derived plugin can carry any licence.
 
-Two behaviors are deliberate and look like bugs if you do not know why. **Size means bytes still to download**, not the total, because the queue is about what is still coming down the wire; and a freshly restarted client reports zero total for queued-but-unplanned apps, which is _unknown_, not _smallest_ — ranking those as zero is what made the first tap look like it did nothing while the second, reversed tap looked correct. Unknown-size items are parked at the end in both directions.
+## Device Lab
 
-And the scope is the **entire** pending list — queued, unqueued and scheduled — renumbered from zero. That empties the "Scheduled" section by design: when Wi-Fi drops mid-download Steam kicks the whole queue out to unqueued and scheduled, and one tap on a sort button is how fifty entries go back in. Sorting also resumes a paused queue, because Steam reacts to a `SetQueueIndex` at the head — the same thing dragging an item to the top does in Steam's own UI.
+`wsgm-device` (`src/WSGM.DeviceLab`, MIT) is a GUI and CLI over the same code. It exists because writing a plugin means answering questions no documentation holds, such as whether a power write actually took, before the plugin exists.
 
----
+The flow is `doctor` and `inventory` (`--shareable` redacts identity for a bug report), then `capture run`, an attended observe-only capture whose export requires typing `OBSERVE` and then `EXPORT` after a preview of the sanitized bundle. `inspect`, `compare` and `correlate` read captures offline. `scaffold` turns a capture into a buildable plugin linking only the SDK. `validate` checks the package without loading code. `test plugin` loads code in a contained worker and runs `DetectAsync` only. `pack` produces a deterministic `.wsgmpkg`.
 
-## Minimum Windows version
+The attended split is enforced. `test hardware` is the only mutation path: one explicit action, a new state directory, an interactive terminal, no CI, elevation and the typed confirmation `RUN HARDWARE`. There is no `--yes`, bulk or remembered-consent route. It reserves the same `Global\WSGM.DeviceOwner` object as WSGM and keeps it until the process exits if cleanup was not verified. Hardware writes demand presence because a capability write is only proven on a real machine, and an uncertain write cannot be undone by a tool that was not watching. The tool never touches live `%LOCALAPPDATA%\WSGM` state.
 
-**Supported and tested: Windows 11 (build 22000+).** The installer enforces this, and it is the only place the full stack is device-verified.
+## Common plugins
 
-The _theoretical_ floor, derived from the APIs in use: the touch stack has existed since Windows 8, so touch is not the limiting factor. What pulls the floor up is the runtime: .NET 9 NativeAOT requires Windows 10 1607+, SDL3 officially supports Windows 10+, and the undocumented DisplayConfig DPI packets are only known-good from Windows 10 1607 onward. Two Windows 11-specific behaviors degrade on older builds: Explorer's self-de-elevation doesn't exist on Windows 10 (the scheduled-task repair carries the full load), and the Xbox `GamingConfiguration` key simply doesn't exist (harmless no-op). To be explicit: _untested_ territory — supported means Windows 11.
+`src/WSGM.Plugin.Sdk` is the MIT, dependency-free contract for integrations that are not a device. `IPlugin` starts with a host-owned instance and generation, receives Desktop/Game and suspend/resume transitions, then stops and disposes. `IPluginHost.PublishState` publishes effective observations with generation, sequence and origin. `PluginManifestReader` accepts at most 64 KiB of JSON, rejects unknown members, checks the API and dependency ranges, and admits only a DLL file name at the package root.
 
----
+Categories are stable strings. Device is `wsgm.device` with zero or one active instance; other categories are open and the host decides multiplicity. A manifest cannot grant itself multiplicity or privileges.
 
-_Everything above is as shipped at the time of writing; the mechanisms marked **device-verified** are the ones that were proven the hard way on real hardware. If you're building a launcher shell, an overlay, or anything that fights Steam Input for a controller — take what you need. That's why this page exists._
+Configuration and state are different records. `IConfigurablePlugin` declares bounded preferences; the host saves only explicit edits carrying the revision the UI read. `PluginStatePublication` is effective state only, at most 128 keys per instance, and cannot reach the configuration store.
+
+`IPluginActions` declares named operations. Each invocation gets a fresh operation id, the current generation, an origin and a deadline. Outcomes are `Dispatched` (sent), `Unconfirmed` (no or mismatched reply), `Rejected`, and `AppliedVerified`, which requires independent evidence of the declared effect. Nothing is retried. `IPluginUi` supplies status, button, toggle and slider descriptions; WSGM renders them on the overlay's Tools page and owns every control. Toggles and sliders need an explicit Apply. A plugin may declare up to 32 widgets of one to eight contribution links each; the user pins them to Quick Access, bounded to 64 pins.
+
+`CommonPluginCatalog` reads `%ProgramFiles%\WSGM\Plugins\<id>` without executing code. Nothing runs until `AppConfig.PluginInstances` names it enabled; the default is empty. `CommonPluginDependencyPlan` orders enabled packages before their consumers and rejects missing, duplicate, incompatible and cyclic dependencies. Loading reuses the same collectible, host-first `PluginLoadContext` as the Device runtime, which is hosted through the same registry by its adapter. Execution is trusted in-process code; load contexts isolate dependencies, not security. A stop that times out keeps its slot reserved until the task actually ends.
+
+## The IR plugin and XIAO IR Mate firmware
+
+`src/WSGM.Plugin.Ir` is the first independent package, category `wsgm.infrared`, using only the common SDK; a Device plugin runs beside it. It owns its command library, the endpoint protocol (`protocol.md`) and the firmware for Seeed's XIAO IR Mate, an ESP32-C3 with an IR transmitter and receiver.
+
+Protocol 1 is one compact JSON object per line, each request carrying `v: 1`, an `id` and an `op`; only a matching id can complete host work. It travels over USB CDC at 115200 or, once paired, over one plain TCP connection to port 7521, advertised by mDNS as `wsgm-ir-<last three MAC octets>.local`.
+
+Pairing always runs over USB, whatever connection is selected: holding the cable is the proof of possession. The plugin mints a random 48-character token, stores the network credentials and token on the endpoint, and keeps only the token, host name and last address in `endpoint.json`; the password is never written to plugin state. Every network request except `identify` must carry the token or the endpoint answers `unauthorized`; `wifi` over the network answers `usb-only`. The token travels unencrypted on the LAN. Firmware 0.1.0 has no network support.
+
+A learned payload is complete: alternating mark and space timings plus `carrierHz` and a `carrierSource` of `assumed`, `protocol`, `measured` or `manual`. This firmware's capture path does not measure the carrier and reports an explicitly assumed 38 kHz; whether the receiver hardware can measure one is unverified. Commands and scenes live in the host's `library.json`, not in firmware slots. Firmware 0.3.0 added `sendCode`, `sendAc` and `protocols`; 0.4.0 carries built-in remotes fixed at build time, serves them over HTTP behind Basic authentication and a required `X-WSGM-IR: 1` header, and exposes them as host actions.
+
+Every send returns `Dispatched`. The endpoint's acknowledgement proves emission, not that a television changed input. Session automation in Settings > Display runs these as ordered steps at Game Mode entry and leave and at desktop startup and wake; entry stops at the first step that did not succeed, nothing is retried, and a rejected step earns no compensation, so a refusal never emits.
+
+Hardware acceptance passed on 2026-09-11. The plugin paired the endpoint over USB; it joined the maintainer's network as `wsgm-ir-15ef50.local`, answered identity over Wi-Fi, and refused an unpaired LAN client. It learned a real HDMI switch remote button over Wi-Fi as a 71-timing NEC frame (address 128, command 1) and replayed it twice; the maintainer confirmed the switch changed to input 1 each time. The assumed 38 kHz carrier was sufficient for that switch; other appliances remain unverified.
+
+## Windows Device Control
+
+The Windows calls behind radios, audio, brightness, displays and power were extracted into `external/windows-device-control`, an MIT library published as `WindowsDeviceControl`. The 1.x Rust helper (`WSGM.Radio.dll`) is gone: WSGM is CoreCLR now, so the library calls WinRT and Win32 from managed code, with no native component and no helper process.
+
+It owns `WindowsRadio` (radio power, Wi-Fi, Bluetooth discovery and pairing), `WifiProfile`, `CoreAudio` (endpoints, default switching through the undocumented `IPolicyConfig`, volume), `Backlight` (the ACPI `\\.\LCD` device, unelevated), `WaveOutFeedback`, the `DisplayTopology`, `DisplayLayouts`, `DisplayScaling`, `DisplayColor` and `DisplayModes` family, `WindowsPower` (schemes, AC and DC values, the hidden hybrid-core placement settings), `WindowsPowerRequest`, `WindowsWakeSecurity` and `ModernStandby` (wake sources, programmable or fixed). WSGM keeps only wording and policy on top, in `Shell/RadioManager.cs` and `Shell/AudioManager.cs`.
+
+### What still holds for radios
+
+Each radio task still has exactly one API that works from an unpackaged process. Radio power is `Windows.Devices.Radios`: an AnyCPU process that lands on x86 enumerates nothing, and `SetStateAsync` is gated by the "Allow apps to control device radios" privacy setting while reads are not. Wi-Fi is `wlanapi`, because WinRT's `WiFiAdapter` needs a `wiFiControl` capability an unpackaged shell cannot declare. Bluetooth discovery is WinRT because the Win32 API cannot see LE devices, and 32feet.NET still fails three ways.
+
+Two constraints hang pairing rather than failing it: the deferral must stay alive until the answer is applied, and each token may complete it at most once, including when a timeout races a late answer. A cancel completes only that attempt's deferrals and then cancels the OS-side operation; one retry offering DisplayPin is kept for devices that reject the first mask. Discovery is push through a `DeviceWatcher`, the radio list is cached briefly because WinRT enumeration can stall, and state aggregates across every radio of a kind.
+
+Joining Wi-Fi is still a minefield. Profiles are authored per what the network advertises, keyed on raw SSID bytes, written all-user because a user-scope profile cannot connect from a shell-less or elevated context, and given collision-free temporary names. The verdict callback is registered before `WlanConnect`, whose acceptance is not success. Only an authentication or key failure re-prompts for the password. On Windows 11 24H2 a scan denied with error 5 is the location-consent gate, which neither elevating nor retrying fixes. The consent store is a diagnostic only: a 25H2 machine reported `radios = Deny` there while `RequestAccessAsync` returned Allowed.
+
+`WSGM.exe --radio-probe` remains as a read-only diagnostic for a shell-less session.
