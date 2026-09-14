@@ -67,4 +67,6 @@ Launch Arguments: --deelevate -- "C:\Games\YourGame\game.exe"
 
 ## Logs
 
-WSGM: `%LOCALAPPDATA%\WSGM\wsgm.log` (Settings > System > Open log location). Service: `%ProgramData%\WSGM\wsgm-service.log`. Launch wrapper: `%LOCALAPPDATA%\WSGM\launch.log`. A problem that is not in wsgm.log did not happen as far as anyone helping is concerned, so paste the file, not a description.
+WSGM: `%LOCALAPPDATA%\WSGM\wsgm.log` (Settings > System > Open log location). Service: `%ProgramData%\WSGM\wsgm-service.log`. Launch wrapper: `%LOCALAPPDATA%\WSGM\launch.log`.
+
+When you report a problem, paste the log rather than describing what happened. Almost everything WSGM does leaves a line in there, and a description usually leaves out the part that matters.
