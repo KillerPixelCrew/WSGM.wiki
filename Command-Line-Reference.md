@@ -1,72 +1,155 @@
 # Command-Line Reference
 
-`WSGM.exe` (installed to `%LOCALAPPDATA%\WSGM\bin`):
+These are the current entry points in WSGM 2.1. Application binaries live in
+`%ProgramFiles%\WSGM\App`; per-user state remains in `%LOCALAPPDATA%\WSGM`. The parser and fixed
+one-shots are in
+[StartupOptions.cs](https://github.com/KillerPixelCrew/WSGM/blob/master/src/WSGM/StartupOptions.cs)
+and [Program.cs](https://github.com/KillerPixelCrew/WSGM/blob/master/src/WSGM/Program.cs).
 
-| Flag                                                        | Effect                                                                                                          |
-| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| _(none)_ or `--settings`                                    | Settings window. The first run shows Quick Setup first.                                                         |
-| `--boot`                                                    | What the logon service starts at sign-in. Runs the Game Mode takeover, or a Desktop session when Start in is Desktop. |
-| `--shell`                                                   | Resident shell session. With Explorer running this is Desktop Mode; the Start Menu shortcut adds `--activate`.  |
-| `--shell --desktop-resident`                                | Desktop session without the takeover, as the service launches it for a Desktop start.                          |
-| `--activate`                                                | Open the overlay in the running session, or start one if none runs.                                            |
-| `--overlay-test`                                            | The sheet alone, without a shell session or device code (development).                                         |
-| `--restore-shell`                                           | Recovery: turn off the sign-in start, start Explorer, restore display scaling, exit. Needs no working GUI or config. |
-| `--setup [--profile=<mode>]`                                | Headless, run by the installer: per-user files, boot manifest, Xbox FSE guard. The profile seeds settings only when no config exists. |
-| `--uninstall-restore`                                       | Restore machine settings (display scaling, UAC, lock-on-wake, Steam autostart entries) from their snapshots.    |
-| `--unregister-shell`                                        | Legacy: quiet restore of an old shell registration. A no-op on service installs.                               |
-| `--set-uac-silent` / `--restore-uac`                        | Elevated one-shot: silence or restore the UAC prompt for admins.                                                |
-| `--disable-lock-on-wake` / `--restore-lock-on-wake`         | Elevated one-shot: disable or restore the sign-in requirement on wake.                                         |
-| `--disable-steam-autostart` / `--restore-steam-autostart`   | Elevated one-shot: disable or put back the Run entries, Startup shortcuts and scheduled tasks Windows uses to start Steam. Rescans; takes no names from the command line. |
-| `--apply-steam-input-shim` / `--remove-steam-input-shim`    | Elevated one-shot: place or park the Steam Input file in Steam's directory.                                    |
-| `--install-device-plugin <path>` / `--remove-device-plugin` | Elevated: replace or clear the protected device package slot. Validates the package again before replacing.    |
-| `--radio-probe`                                             | Diagnostics for Wi-Fi and Bluetooth control from a shell-less session.                                         |
-| `--verbose`                                                 | Debug-level logging for this run.                                                                               |
+## WSGM.exe
 
-Flags that maintain the machine bypass the one-package startup gate, so recovery works even when two device packages are installed. `--overlay-test` does not.
+| Flag                                                      | Effect                                                                                                                                   |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| _(none)_ or `--settings`                                  | Open Settings, or activate the resident process's Settings window.                                                                       |
+| `--boot`                                                  | Run the Game Mode boot takeover. The service chooses this flag only for a Game start.                                                    |
+| `--shell`                                                 | Start the resident shell session.                                                                                                        |
+| `--shell --desktop-resident`                              | Start a Desktop session without Explorer takeover.                                                                                       |
+| `--activate`                                              | With `--shell` or `--boot`, open the overlay in the existing/new session. Alone it still selects Settings.                               |
+| `--overlay-test`                                          | Open the development sheet with preview state, without a normal shell or live device lifecycle.                                          |
+| `--cef-plugins-off`                                       | Suppress common-plugin Steam CEF frontend injection for this run. Combine with a session mode.                                           |
+| `--verbose`                                               | Enable debug logging for this run.                                                                                                       |
+| `--restore-shell`                                         | Early desktop recovery, before logging or Avalonia; attempt to disarm sign-in start and restore Explorer before optional state recovery. |
+| `--unregister-shell`                                      | Quietly restore a legacy shell-registration snapshot.                                                                                    |
+| `--uninstall-restore`                                     | Restore owned HidHide changes and machine/user takeovers; a nonzero result retains unsettled recovery state.                             |
+| `--setup [--answers=<file>]`                              | Setup-owned configuration and installation initialization. Answers preserve explicit setup choices.                                      |
+| `--export-setup-answers=<file>`                           | Export current/default setup choices for the setup program.                                                                              |
+| `--set-uac-silent` / `--restore-uac`                      | Apply or restore the saved Windows administrator prompt policy.                                                                          |
+| `--disable-lock-on-wake` / `--restore-lock-on-wake`       | Apply or restore the recorded Windows wake-lock/sign-in policy.                                                                          |
+| `--disable-steam-autostart` / `--restore-steam-autostart` | Rescan and disable, or restore, owned Steam autostart entries. Accepts no arbitrary entry name.                                          |
+| `--disable-other-managers`                                | Detect and apply the accepted takeover of other handheld managers. Uninstall restores its recorded changes.                              |
+| `--apply-steam-input-shim` / `--remove-steam-input-shim`  | Deploy or retire the owned Steam Input proxy file.                                                                                       |
+| `--restore-steam-chord-template`                          | Restore Valve's guide-chord template from the owned backup.                                                                              |
+| `--restore-steam-content`                                 | Restore the owned movie override and theme link.                                                                                         |
 
-`WSGM.LogonService.exe` (in `Program Files\WSGM`, driven by setup):
+Shell/boot selection takes precedence over Settings, then overlay-test, then default Settings.
+Machine-maintenance one-shots are handled earlier. `--desktop-shell-probe`, the shell-anchor process
+mode and `--open-link=<url>` are fixed internal integration paths, not general command execution.
+The retired `--profile=`, `--radio-probe` and device-slot install/remove flags are not current user
+commands. Install or remove a `.wsgmpkg` through Settings or setup, with a restart when required.
 
-| Flag          | Effect                                                    |
-| ------------- | --------------------------------------------------------- |
-| `--install`   | Create or reconfigure the WSGM Logon Service and start it |
-| `--uninstall` | Stop and delete the service                               |
+To recover from a failing Steam plugin frontend, exit the existing WSGM resident before starting
+this command. A second instance does not change the running owner's startup flags:
 
-`WSGM.Launch.exe`, the per-game launch wrapper. You normally never type it: the sheet's Steam page writes it into the game's Steam settings for you.
-
-| Flag                   | Effect                                                                                   |
-| ---------------------- | ---------------------------------------------------------------------------------------- |
-| `--deelevate`          | Run the game at medium integrity, for titles that refuse to start elevated               |
-| `--input-lease`        | Block Steam Input for the game's lifetime through the file Steam already loaded. Never injects. |
-| `--input-lease-inject` | Same block, delivered by injection. The only route in the shipped product that injects   |
-| `--`                   | Everything after this is the game's own command. Required.                              |
-| `--status`             | Report the Steam Input gate's lease and handle counts                                    |
-| `--rescan`             | Ask Steam to rediscover controllers                                                      |
-| `--target-name <exe>`  | Process the gate is injected into (default `steam.exe`)                                  |
-| `--payload <dll>`      | Override the path to the gate DLL                                                        |
-
-At least one of `--deelevate`, `--input-lease`, `--input-lease-inject` is required. De-elevation combines with either lease mode; the two lease modes are mutually exclusive. The wrapper shows a small console window while the game runs. That is deliberate: a windowless wrapper is treated by Steam as a game, gets Steam Input hooked into it, and dies before it starts anything.
-
-Every controlled launch also strips `SDL_GAMECONTROLLER_IGNORE_DEVICES` from the game's environment. Steam sets it to hide direct controllers from SDL, which would also hide WSGM's virtual pad.
-
-## Per-game launch fixes
-
-Open the sheet on a game's page, go to Steam > Per-game launch fixes, pick the fix. WSGM writes it into the running client, no restart. Remove launch fixes puts the original settings back.
-
-With the Steam integration off, the same buttons copy the command and you paste it yourself. Normal Steam title, Launch Options:
-
-```
-"%LOCALAPPDATA%\WSGM\bin\WSGM.Launch.exe" --deelevate --input-lease -- %command%
+```text
+"C:\Program Files\WSGM\App\WSGM.exe" --shell --desktop-resident --cef-plugins-off
 ```
 
-Non-Steam shortcut. Steam ignores an exe-replacement launch option there, so the wrapper goes in Target and the program in Launch Arguments:
+If the renderer is already stuck, restart Steam while WSGM is in this recovery mode. Manual CEF
+debugging must wait until the current Steam logs confirm that Steam and Big Picture have fully
+finished starting; a process, port or newly created window alone is not sufficient. See
+[How it Works](How-it-Works#attended-cef-debugging).
 
+## WSGM.Setup.exe
+
+Setup is elevated and requires the elevated account to match the interactive session user. Its
+parser refuses unknown arguments. The full transaction and exit-code table is in
+[setup.md](https://github.com/KillerPixelCrew/WSGM/blob/master/docs/setup.md).
+
+| Flag                               | Effect                                                                                 |
+| ---------------------------------- | -------------------------------------------------------------------------------------- |
+| _(none)_                           | Choose install, update or the same-version repair/uninstall flow from installed state. |
+| `/quiet` or `/silent`              | Run without the setup pages; report through exit code and setup log.                   |
+| `/update`, `/repair`, `/uninstall` | Select that setup operation.                                                           |
+| `/finishdrivers`                   | Setup's scheduled post-restart USB/IP phase, followed by service installation.         |
+| `/answers=<file>`                  | Quiet setup: use an explicit setup-answers file.                                       |
+| `/plugin=<id>` or `/plugin=none`   | Select the device package or no device package for quiet setup.                        |
+| `/removedata`                      | Uninstall: request user-data removal while preserving unsettled recovery obligations.  |
+| `/keepcomponents`                  | Uninstall: keep USB/IP and HidHide.                                                    |
+| `/payload=<directory>`             | Development: use that payload directory instead of the embedded payload.               |
+
+Quiet setup never restarts Windows itself. Exit code `6` means the driver update needs a restart,
+sign-in startup is disabled and WSGM has not been restarted. The `/finishdrivers` phase completes
+the driver and service work on the next boot.
+
+`WSGM.LogonService.exe --install` creates/reconfigures and starts the service; `--uninstall` stops
+and removes it. Setup owns both operations.
+
+## WSGM.Launch.exe
+
+This wrapper de-elevates an ordinary game and/or holds a Steam Input lease for its process tree. The
+overlay's Steam > Per-game launch fixes normally composes the command.
+
+| Flag                          | Effect                                                                                                                  |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `--deelevate`                 | Start the target at medium integrity.                                                                                   |
+| `--input-lease`               | Hold an input block through the resident Steam proxy; never inject. Failure to acquire is reported and launch proceeds. |
+| `--input-lease-inject`        | Acquire the input block through explicit injection into Steam.                                                          |
+| `--`                          | End wrapper options; the following command belongs to the game.                                                         |
+| `--status`                    | Report the gate's lease/handle status.                                                                                  |
+| `--rescan`                    | Ask Steam to rediscover controllers.                                                                                    |
+| `--target-name <process.exe>` | Override the gate's target process name.                                                                                |
+| `--payload <dll>`             | Override the input-gate payload path.                                                                                   |
+
+A launch needs at least one behavior. The two lease modes are mutually exclusive and either can
+combine with de-elevation; standalone diagnostics do not require a game command. Child environments
+remove `SDL_GAMECONTROLLER_IGNORE_DEVICES`, which would otherwise also hide WSGM's virtual pad. The
+wrapper waits on the contained process tree so a launcher exiting does not release the lease while
+its game still runs.
+
+For a Steam title, Launch Options:
+
+```text
+"C:\Program Files\WSGM\App\WSGM.Launch.exe" --deelevate --input-lease -- %command%
 ```
-Target:           "%LOCALAPPDATA%\WSGM\bin\WSGM.Launch.exe"
+
+A non-Steam shortcut needs the wrapper as Target because Steam ignores an executable-replacing
+launch option there:
+
+```text
+Target:           "C:\Program Files\WSGM\App\WSGM.Launch.exe"
 Launch Arguments: --deelevate -- "C:\Games\YourGame\game.exe"
 ```
 
+WSGM composes existing options and records the shortcut's original values before changing them. With
+CEF disabled, the launch-fix controls provide the command for manual use.
+
+## WSGM.PackagedLaunch.exe
+
+The Library Importer writes these commands for Xbox/UWP/MSIX titles. This launcher is separate from
+`WSGM.Launch`; it does not compose with that wrapper's de-elevation mode.
+
+```text
+WSGM.PackagedLaunch.exe --aumid <family!app> --mode steam-overlay|controller-only
+                       [--multiplayer] [--acknowledge-ban-risk] [--args <text>]
+                       [--diagnostics] [--report-privileges]
+WSGM.PackagedLaunch.exe --recover
+WSGM.PackagedLaunch.exe --help
+WSGM.PackagedLaunch.exe --follow [--dir <install-folder>] [--marker <instance-folder>]
+                       -- "<launcher-program>" <arguments>
+```
+
+`controller-only` never injects. The experimental `steam-overlay` route requires the explicit
+acknowledgement when combined with `--multiplayer`; compatibility with anti-cheat is unverified.
+Runtime classification comes from the activated process, not a `--runtime` option. `--diagnostics`
+is for attended investigation. `--recover` releases abandoned package-lifetime exemptions and
+reports failure if any remain recorded.
+
+Follow mode requires at least one non-root directory or marker path, starts the launcher and
+supervises only its recognized game. A marker is for the Java process naming that Minecraft
+instance. Arguments after `--` are preserved from the raw Windows command line. It injects nothing.
+See
+[the launcher guide](https://github.com/KillerPixelCrew/WSGM/blob/master/docs/packaged-game-launcher.md)
+for process identity, job ownership, recovery, refusal outcomes and dated hardware evidence.
+
 ## Logs
 
-WSGM: `%LOCALAPPDATA%\WSGM\wsgm.log` (Settings > System > Open log location). Service: `%ProgramData%\WSGM\wsgm-service.log`. Launch wrapper: `%LOCALAPPDATA%\WSGM\launch.log`.
+| Owner                  | Path                                      |
+| ---------------------- | ----------------------------------------- |
+| WSGM                   | `%LOCALAPPDATA%\WSGM\wsgm.log`            |
+| Game wrapper           | `%LOCALAPPDATA%\WSGM\launch.log`          |
+| Packaged-game launcher | `%LOCALAPPDATA%\WSGM\packaged-launch.log` |
+| Logon service          | `%ProgramData%\WSGM\wsgm-service.log`     |
+| Setup                  | `%ProgramData%\WSGM\setup.log`            |
 
-When you report a problem, paste the log rather than describing what happened. Almost everything WSGM does leaves a line in there, and a description usually leaves out the part that matters.
+Report the relevant log and the action that preceded the failure. Dated captures and older
+successful runs do not establish the current Steam startup's readiness or a new hardware pass.

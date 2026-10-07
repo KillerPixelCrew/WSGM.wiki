@@ -1,19 +1,28 @@
 # WSGM, Windows Steam Game Mode
 
 WSGM reconstructs the SteamOS Game Mode experience on Windows 11, on gaming handhelds, gaming PCs
-and DIY Steam Machines: sign in, land in Steam Big Picture, control everything with the pad and the
-touchscreen, and only see the desktop when you ask for it. Explorer stays your Windows shell.
+and DIY Steam Machines. Explorer stays the registered Windows shell; WSGM can remain on the desktop
+or take over into Steam Big Picture and restore it afterwards.
 
-- **[How it Works](How-it-Works)**: the technical deep-dive, and why each piece works the way it
-  does. The logon service and the Explorer takeover, Desktop Mode and the Game Mode entry
-  transaction, the Steam autostart takeover, the Steam Input Lease, the quick access sheet, the
-  Steam CEF bridge and everything built on it (Steam's own Quick Access Menu revived, storage and
-  screensaver pages, libraries, tabs, badges, artwork, launch fixes), device plugins and the Claw
-  reference package, common plugins and the IR endpoint, RTSS performance, display layouts, power,
-  and recovery.
-- **[Command-Line Reference](Command-Line-Reference)**: every `WSGM.exe`, service and launch-wrapper
-  flag, how per-game launch fixes are applied, and where the logs live.
-- [Releases](https://github.com/KillerPixelCrew/WSGM/releases): installer downloads.
-- [README](https://github.com/KillerPixelCrew/WSGM#readme): features, install modes, recovery.
-- [docs](https://github.com/KillerPixelCrew/WSGM/tree/master/docs): the in-repo documentation the
-  wiki page summarizes, with the exact log lines and budgets.
+- **[How it Works](How-it-Works)** follows the current 2.1 source from logon, setup and recovery
+  through input ownership, the fullscreen overlay, profiles, RTSS and AutoTDP, display and power,
+  Steam's CEF bridge, the library importer and launchers, themes, videos and sounds, device and GPU
+  packages, common frontends and Windows Device Control. Historical hardware evidence and pending
+  acceptance are marked separately.
+- **[Command-Line Reference](Command-Line-Reference)** covers the application, setup, logon service,
+  both launchers, recovery flags and log paths.
+- **[Documentation index](https://github.com/KillerPixelCrew/WSGM/blob/master/docs/README.md)**
+  links the mechanism references, product decisions and dated findings.
+- **[Architecture](https://github.com/KillerPixelCrew/WSGM/blob/master/docs/architecture.md)** and
+  **[source map](https://github.com/KillerPixelCrew/WSGM/blob/master/docs/source-map.md)** connect
+  the full codebase to its owners, contracts and validation.
+- **[SteamUiToolkit](https://github.com/KillerPixelCrew/steam-ui-toolkit)** and
+  **[WindowsDeviceControl](https://github.com/KillerPixelCrew/windows-device-control)** document the
+  reusable Steam and Windows libraries pinned by WSGM.
+- [README](https://github.com/KillerPixelCrew/WSGM#readme) describes features, installation and
+  recovery; [Releases](https://github.com/KillerPixelCrew/WSGM/releases) holds published downloads.
+
+Before any attended CEF debugging connection, confirm from the current Steam logs that Steam and Big
+Picture have fully finished starting. Connecting during startup has hung the entire UI and required
+force-closing it. The runtime's window gate and the stronger manual-debugging rule are explained in
+[How it Works](How-it-Works#attended-cef-debugging).
